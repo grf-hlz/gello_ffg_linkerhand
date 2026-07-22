@@ -1,0 +1,2 @@
+# Install into the ROS 2 Jazzy system Python only when python3-zmq is unavailable.
+pyzmq>=25

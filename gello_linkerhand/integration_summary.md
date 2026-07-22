@@ -1,0 +1,1392 @@
+# UR5-CB3 + Linker Hand O6 + FFG（ROS 2 双工作区）融合集成说明
+
+> 更新时间：2026-07-22  
+> 适用目录：`gello_linkerhand/`、`ros2_hand_ws/`、`ros2_ffg_ws/`  
+> 运行平台：Ubuntu + ROS 2 Jazzy + Conda `gello_ffg_linkerhand`
+
+本文按“先理解数据流，再理解代码，最后照步骤启动”的顺序编写。当前默认触觉采集链路已经切换为 O6 矩阵触觉：
+
+> `LinkerHandApi.get_matrix_touch()` 数据 → `/cb_right_hand_matrix_touch`（JSON）→ ROS 2/ZMQ bridge → `hand_touch` → LeRobot `observation.touch`。
+
+现场历史 ROS 日志和 O6 CAN 实现均确认当前手每指矩阵为 `10×4`。代码保存五指原始矩阵，最终 shape 为 `(5,10,4)`，共 200 个 0～255 原始值；指序固定为拇、食、中、无名、小。`/cb_right_hand_matrix_touch_mass` 只包含每指合值，会丢失空间分布，因此不作为数据集触觉来源。
+
+> **2026-07-20 实机状态：** `/cb_right_hand_force` 没有 publisher；`/cb_right_hand_matrix_touch` 有 O6 驱动 publisher，矩阵合值 topic 实测约 58 Hz。融合协议已由 v2 升级为 v3 并接通完整矩阵。启动时必须同时重启 Terminal 1、5、6，旧 bridge/Wrapper 不能与新协议混跑；默认数据集改为 `local/ur5_linkerhand_matrix_touch_dataset`。
+
+---
+
+## 0. 先理解整体方案
+
+### 0.1 灵巧手是否能读两种触觉数据
+
+从 `ros2_hand_ws` 内的 SDK 接口看，确实存在两组读取 API：
+
+| 触觉接口 | 数据含义 | ROS 2 topic | 当前用途 |
+|---|---|---|---|
+| `get_force()` | 法向压力、切向压力、切向方向、接近感应 | `/cb_right_hand_force`，`Float32MultiArray` | 当前 O6 不支持；融合代码不再订阅 |
+| `get_matrix_touch()` / `get_matrix_touch_v2()` | 拇、食、中、无名、小指的二维触觉矩阵 | `/cb_right_hand_matrix_touch`，JSON 字符串 | **当前默认方案，写入 `observation.touch`** |
+
+但这里有一个容易误解的地方：**有两套 API，不等于同一只手一定会同时返回两套有效数据。** 官方 ROS 2 驱动会先读取 `touch_type`：
+
+- `touch_type == 1`：创建并发布 `/cb_right_hand_force`；
+- `touch_type > 1`：创建并发布矩阵触觉相关 topic；
+- `touch_type == -1`：未识别到触觉传感器。
+
+本机只有矩阵 topic，表示驱动走的是 `touch_type > 1` 分支；`touch_type` 来自硬件查询，不是可用 `-p touch_type:=1` 强制覆盖的 ROS 参数。ROS 手驱动内部为了避免一次阻塞 CAN 太久，会按周期调用五个逐指 matrix getter；它们提供的就是 `get_matrix_touch()` 返回的同一组五指矩阵。Conda 端仍不直接创建第二个 SDK 实例，避免抢占 `can0`。
+
+### 0.2 为什么现在分成三个目录
+
+| 目录 | 职责 | 是否被运行时使用 |
+|---|---|---|
+| `gello_software/` | 原 GELLO + 旧夹爪框架，作为历史基线保留 | 否；新流程不从这里 import |
+| `gello_linkerhand/` | UR、GELLO、相机、跨环境 Wrapper、LeRobot 数据采集 | 是，Conda 侧主工程 |
+| `ros2_ffg_ws/` | 读取 FFG、标定并映射成 O6 六维目标 | 是，ROS 2 侧手套工作区 |
+| `ros2_hand_ws/` | 独占 `can0`，控制 O6，并发布实际关节和触觉 | 是，ROS 2 侧灵巧手工作区 |
+
+`gello_linkerhand` 与两个 ROS 2 工作区之间没有 Python import 或符号链接；它们通过 ROS topic 和本机 ZMQ 端口通信。旧的 `linkerhand-python-sdk/`、`linkerhand_telop_python/` 已删除，不再是运行依赖。
+
+### 0.3 关键设计判断
+
+1. **CAN 只有一个所有者**：仅 `ros2_hand_ws` 打开 `can0`。Conda 端不直接导入灵巧手 SDK，也不访问 CAN。
+2. **手套不能绕过 gello 直控灵巧手**：FFG 原 topic 保持 `/cb_right_hand_control_cmd`；O6 驱动的命令订阅 remap 到 `/gello/right_hand_control_cmd`，中间由 bridge 和 gello follower 接管。
+3. **两个 Python 环境隔离**：ROS 2 Jazzy 使用系统 Python 3.12；GELLO、`ur_rtde`、RealSense 和 LeRobot 使用 Conda Python 3.11。
+4. **不同设备频率解耦**：UR 控制循环默认 100 Hz；FFG/O6 约 30 Hz；LeRobot 录制严格按 30 fps 的时间栅格取样。
+5. **记录实际状态**：`observation.state[6:12]` 来自 O6 实际状态 topic；`action[6:12]` 才是手套给出的目标值。
+6. **触觉不允许静默失效**：启用触觉采集时，开始录制前必须收到新鲜、shape 正确的矩阵；录制中矩阵中断会丢弃当前未完成 Episode。
+
+### 0.4 控制流与数据流
+
+```text
+ROS 2 Jazzy
+  FFG → /cb_right_hand_control_cmd → ros2_hand_bridge.py → ZMQ :6010
+                                                               ↓
+Conda            GELLO ─┐                         FFGGloveAgent(:6010)
+                        ├→ CombinedArmHandAgent ←──────────────┘
+                        │  action = [UR 目标6 | O6 目标6]
+                        ↓
+                 RobotEnv / follower ZMQ :6001
+                        ↓
+                 URWithHandRobot
+                   ├→ ur_rtde → UR5-CB3
+                   └→ LinkerHandRobot → ZMQ :6012
+                                           ↓
+ROS 2                /gello/right_hand_control_cmd → O6 驱动 → can0
+                                                        │
+                    /cb_right_hand_state ───────────────┤
+                                                        ↓
+                    ros2_hand_bridge.py → ZMQ :6011 → LinkerHandRobot
+
+触觉分支
+  当前 O6：/cb_right_hand_matrix_touch → bridge → :6011
+           → LinkerHandRobot 恢复 (5,10,4) → LeRobot observation.touch
+  /cb_right_hand_matrix_touch_mass 仅用于诊断，不写入数据集
+
+相机分支
+  D415(wrist :5000) + D435(base :5001) → RobotEnv → LeRobot v3.0
+```
+
+### 0.5 动作、状态与触觉维度
+
+| 字段 | shape | dtype | 顺序/来源 |
+|---|---:|---|---|
+| `observation.state` | `(12,)` | `float32` | UR 实际关节 6（rad）+ O6 实际电机值 6（0～255） |
+| `action` | `(12,)` | `float32` | GELLO 目标 6（rad）+ FFG/O6 目标 6（0～255） |
+| `observation.touch` | `(5,10,4)` | `float32` | O6 五指原始矩阵压力值（0～255） |
+| `observation.images.base` | `(480,640,3)` | `video` | D435 全局 RGB |
+| `observation.images.wrist` | `(480,640,3)` | `video` | D415 腕部 RGB |
+
+O6 六维顺序固定为：
+
+```text
+[thumb_flex, thumb_abad, index_flex, middle_flex, ring_flex, pinky_flex]
+```
+
+`observation.touch` 的三个轴固定为：
+
+```text
+axis 0 / finger: [thumb, index, middle, ring, little]
+axis 1 / row:    0..9
+axis 2 / column: 0..3
+```
+
+bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-major 临时展平为 200 项，并同时发送 `touch_shape=[5,10,4]`；Wrapper 严格核对 shape 后恢复三维。LeRobot 中始终保存三维张量，不做归一化，也不把每指求和。
+
+### 0.6 2026-07-20 现场联调结论
+
+本轮从 bridge、相机、GELLO、UR 和 O6 五条链路逐层定位，已确认的问题和处理结果如下：
+
+| 现象 | 已确认原因 | 处理与当前结论 |
+|---|---|---|
+| bridge 启动时报 `Context has no such option: HANDLE` | bridge 把 `rclpy.node.Node` 自己的 `self._context` 覆盖成了 `zmq.Context`，`create_timer()` 随后把 ZMQ Context 当成 ROS Context 使用 | ZMQ 成员已改名为 `self._zmq_context`；bridge 可越过 timer 创建并正常运行 |
+| 相机 5000/5001 报 `Address already in use` | 上一次启动遗留的相机子进程仍绑定端口 | 清理遗留进程后恢复；相机 launcher 现会监视子进程并在 `Ctrl+C` 时终止、回收全部子进程 |
+| 相机终端反复打印 `Timeout in Camera Server`，主控停在初始观测 | 旧日志既可能只是“暂无客户端请求”，也可能掩盖 RealSense 已枚举但不出帧；本次两台相机直接 `wait_for_frames()` 均超时 | 对两台 RealSense 执行硬件复位后直接取帧恢复；代码增加启动预热、6 秒客户端超时、端点化错误和显式关闭。服务空闲不再刷超时日志 |
+| `gello_get_offset.py` 出现 `-3001` | `-3001` 是 Dynamixel `COMM_RX_TIMEOUT`；第一次现场原因是 GELLO 主机械臂未上电 | GELLO 上电后可初始化；驱动现要求收到首帧真实关节状态后才报告成功，不再静默退回假驱动 |
+| 遥操进入 `Start` 数秒后 UR 突然不再跟随，后台报 `SerialException` | 不是 UR5/RTDE 断连；内核日志记录 FTDI `urb status: -71`、USB disconnect/reconnect，GELLO 串口从 `ttyUSB1` 重枚举为 `ttyUSB2` | 使用稳定的 `/dev/serial/by-id/...`；优先处理 USB 线缆、供电 Hub、接地和电磁干扰。驱动连续 5 次读失败或串口异常会把错误抛回主循环并安全停止 |
+| 旧 bridge 持续警告缺少 `O6 get_force publisher` | 当前 O6 是矩阵触觉型号，驱动只发布矩阵 topic | 已将 bridge 改订阅 `/cb_right_hand_matrix_touch`；新版应检查 `O6 matrix_touch publisher`，并把 `(5,10,4)` 数据转发到采集链路 |
+| 打印 `ROS 2 输入就绪` 后看起来“卡住” | 该行只表示 FFG 与 O6 状态就绪，之后还要读取两路相机、校验 12 维链路并做 UR/GELLO 起始对齐 | 主控现逐阶段打印进度；若停在某一行，可直接定位是相机、follower、GELLO 还是起始对齐问题 |
+
+本轮还只读确认了 UR Dashboard 状态为 `RUNNING`、安全模式为 `NORMAL`、程序处于运行状态。发生停机时 UR follower 的 6001 请求和 RTDE 状态仍正常，因此不能把 GELLO USB 断链误判为 UR 网络断开。
+
+---
+
+## Part A：代码修改清单（What / Why / How）
+
+下面路径默认相对 `gello_linkerhand/`。涉及 ROS 2 工作区时会写完整相对路径。
+
+### A.1 跨环境协议与桥接
+
+#### 1. `gello/hand_io.py`
+
+- **What**：集中定义 O6 六关节顺序、`(5,10,4)` 矩阵 schema、五指 JSON 键、ZMQ 端口、消息类型和协议校验；增加 `normalize_matrix_touch()` 与 `coerce_matrix_touch()`。
+- **Why**：ROS 2 bridge、手套 Agent、灵巧手 Wrapper 和 LeRobot recorder 必须共享同一份 shape 与指序。旧协议 v2 是 20 维 `get_force`，不能与矩阵消息混跑。
+- **How**：协议版本升级为 3；固定 `TOUCH_SHAPE=(5,10,4)`、`TOUCH_DIM=200`；按 `thumb/index/middle/ring/little` 严格检查五个 `10×4` 矩阵，拒绝缺键、错 shape、NaN、Inf、负数和大于 255 的值；ZMQ 展平数据必须携带完全匹配的 `touch_shape`。
+
+#### 2. `ros2_bridge/ros2_hand_bridge.py`
+
+- **What**：提供 FFG 命令、O6 命令、O6 实际状态和完整矩阵触觉的双向 ROS 2/ZMQ 桥。
+- **Why**：Conda 不能直接加载 ROS 2 Python；同时必须让 `ros2_hand_ws` 成为 CAN 唯一所有者。
+- **How**：
+  - 订阅 `/cb_right_hand_control_cmd`，通过 6010 发给 `FFGGloveAgent`；
+  - 从 6012 接收 gello 的 O6 目标，发布 `/gello/right_hand_control_cmd`；
+  - 订阅 `/cb_right_hand_state` 和 `std_msgs/String` 类型的 `/cb_right_hand_matrix_touch`；
+  - 解析 JSON、校验五指 `10×4`、提取 SDK stamp，再通过 6011 发送 200 项展平值、`touch_shape=[5,10,4]` 和 `touch_source=matrix_touch_raw`；
+  - 不订阅 `/cb_right_hand_force`，也不用只含五指合值的 `/cb_right_hand_matrix_touch_mass`；
+  - ZMQ 使用最新帧语义，避免旧命令排队造成遥操延迟；
+  - ZMQ Context 使用独立成员 `self._zmq_context`，不再覆盖 `rclpy.node.Node` 管理的 `self._context`。这修复了 `create_timer()` 阶段的 `AttributeError: Context has no such option: HANDLE`。
+
+#### 3. `ros2_bridge/requirements.txt`
+
+- **What**：声明 bridge 的额外依赖 `pyzmq`。
+- **Why**：ROS 2 Jazzy 的系统 Python 默认不一定安装 ZMQ。
+- **How**：优先使用 Ubuntu 的 `python3-zmq`，pip 文件仅作备用。
+
+### A.2 Wrapper 与组合控制
+
+#### 4. `gello/agents/ffg_glove_agent.py`
+
+- **What**：将 FFG ROS 输出封装成标准 `Agent`，并由 `CombinedArmHandAgent` 拼接 GELLO 六维和 FFG 六维。
+- **Why**：主循环需要一个统一的 12 维 leader action。
+- **How**：JSON 消息使用版本、类型、序号和时间戳；接收线程只保留最新目标；未收到真实手套帧时使用安全张手值，但正式启动检查不会把该占位值当成“已就绪”。
+
+#### 5. `gello/robots/linker_hand.py`
+
+- **What**：把 O6 封装为标准六自由度 `Robot`，但不直接访问 CAN。
+- **Why**：保留 gello 抽象接口，同时让 ROS 2 手驱动独占硬件。
+- **How**：后台线程以约 30 Hz 发送目标，另一个线程接收实际关节、速度和矩阵触觉；严格核对协议中的 `touch_shape`，恢复为 `(5,10,4)`；只有 `matrix_touch_raw` 且 source time 更新时才刷新触觉新鲜度；提供 `hand_bridge_ready`、`hand_touch_ready` 和 age 字段。
+
+#### 6. `gello/robots/ur_with_hand.py`
+
+- **What**：把 UR5 六维与 O6 六维组合成 12 维 follower。
+- **Why**：`RobotEnv` 面向单个 `Robot`，需要一个统一接口管理两台执行设备。
+- **How**：前六维走 `ur_rtde`，后六维走 bridge；观测拼接实际位置和速度，并透传 `(5,10,4)` 的 `hand_touch` 及健康状态。
+
+#### 7. `gello/robots/ur.py`
+
+- **What**：无夹爪模式只保留 UR 六轴；关节速度读取真实 `getActualQd()`；补充安全关闭。
+- **Why**：旧夹爪已拆除，且不能把关节位置误记成速度。
+- **How**：退出时执行 `servoStop()`、`stopScript()` 和连接释放；旧夹爪类仍保留供其他任务使用。
+
+#### 8. `gello/agents/gello_agent.py`
+
+- **What**：允许 `gripper_config=None`，并增加关闭入口。
+- **Why**：当前 GELLO 只输出机械臂六关节，不再生成旧夹爪第七维。
+- **How**：保留原夹爪配置兼容性，把配置类型和无夹爪分支补完整；退出时把 `close()` 继续传递给底层 Dynamixel robot/driver。
+
+#### 9. `gello/dynamixel/driver.py`、`gello/robots/dynamixel.py`
+
+- **What**：把 GELLO 串口初始化和运行期断链改为 fail-fast，并补齐资源释放。
+- **Why**：旧实现会在 torque 设置失败后仍打印 `Successfully initialized`，读取线程异常后主循环还可能继续使用最后一帧，从而让“GELLO 已断开”表现成“UR5 突然不动”。
+- **How**：
+  - 真实遥操显式使用 `use_fake_fallback=False`，硬件失败不能静默退回假机器人；
+  - 初始化时 torque-disable 必须成功，并在 2 秒内收到首帧真实关节状态才算成功；
+  - 连续 5 次 Dynamixel 读取失败，或 pyserial 抛出断链异常时，读取线程保存错误并停止；
+  - `get_joints()` / `get_positions_and_velocities()` 把后台错误抛回主控制线程，使遥操进入统一的安全停止与清理流程；
+  - 当前初始化路径只检查设备是否存在、当前用户是否有读写权限以及端口是否被占用，不再自动杀进程或执行 `sudo chmod`；
+  - `close()` 会停止读取线程并关闭串口。
+
+### A.3 LeRobot 数据采集
+
+#### 10. `gello/utils/control_utils.py`
+
+- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；默认数据集改为 `local/ur5_linkerhand_matrix_touch_dataset`。
+- **Why**：旧夹爪数据是 7 维，旧触觉数据分别有 6 维摘要和 20 维 `get_force`，都不能与本版矩阵触觉混写。
+- **How**：
+  - `TOUCH_NAMES=[finger,row,column]` 声明三个轴，五指语义顺序固定为拇、食、中、无名、小；
+  - 每帧保持三维 shape，验证有限值和 O6/触觉的 0～255 范围；
+  - 100 Hz 控制循环按理想时间栅格降采样为 30 fps；
+  - 追加已有数据集前核对 fps、dtype、shape 和 names；
+  - 启用触觉时，矩阵未就绪则拒绝开始，录制中断则清空当前 Episode buffer。
+
+#### 11. `experiments/run_teleop_linkerhand.py`
+
+- **What**：融合遥操和采集主入口；增加 FFG、O6 状态及 `matrix_touch` 启动检查、分阶段启动日志、起始对齐保护和统一关闭流程。
+- **Why**：任何一路仍是默认值时开始采集，都会产生看似合法但实际错误的数据；相机或 GELLO 断链也必须明确停止，不能表现为无提示卡住或继续发送陈旧目标。
+- **How**：
+  - 纯遥操只要求 FFG + O6 状态；启用保存且未指定 `--no-touch` 时，再要求 `hand_touch_ready`；
+  - 依次打印“ROS 2 输入就绪”“读取两路相机与 follower 初始观测”“校验 12 维控制链路”“机械臂移动到 GELLO 起始位姿”，便于定位卡在哪一层；
+  - 机械臂起始检查只作用于前六维，最大允许偏差为 `0.5 rad`；插值步数使用 `ceil(max_error / 0.01)`，每步不超过 `0.01 rad`，并排除重复发送起点；
+  - 异常时打印 `[run_teleop] ❌ 遥操已安全停止` 并向上抛出，`finally` 关闭 leader、follower 的 ZMQ 客户端和全部相机客户端；Terminal 5 的 follower 服务仍按停止顺序单独退出。
+
+#### 12. `experiments/launch_nodes.py`
+
+- **What**：增加 `ur_linkerhand` follower 入口和 bridge 参数。
+- **Why**：让 UR/O6 组合机器人继续使用 gello 原有 ZMQ robot service。
+- **How**：Conda 进程仅控制 UR 并连接 6011/6012，不导入 `rclpy`、`python-can` 或官方手 SDK；保留 `--mock`、`--no-touch`。
+
+### A.4 测试、脚本与说明
+
+#### 13. `tests/test_hand_io.py`
+
+- **What**：覆盖协议 v3、五指顺序、矩阵 shape 和数值范围。
+- **Why**：指序或行列转置会悄悄改变触觉空间语义，必须有确定性测试。
+- **How**：验证正确 JSON 按 finger/row/column 顺序展平，并拒绝缺指、`10×4` 之外的 shape、NaN、Inf、负数、超过 255 以及错误的 `touch_shape`。
+
+#### 14. `tests/test_ros2_hand_wrappers.py`、`tests/test_ros2_hand_bridge_matrix.py`
+
+- **What**：用随机本地端口模拟 FFG、O6 telemetry、O6 command，并增加 ROS `String` → bridge → ZMQ Wrapper 的矩阵集成测试。
+- **Why**：无硬件也要验证协议 v3、三维恢复、readiness 和跨 ROS/Conda 边界的数据顺序。
+- **How**：Conda 测试直接验证 ZMQ 双向通信；系统 Python 测试创建临时 ROS 节点发布五指 JSON，并确认 Wrapper 收到的 shape 和 200 个值完全一致。
+
+#### 15. `tests/test_lerobot_schema.py`
+
+- **What**：使用已安装的 `lerobot` 创建临时 v3 数据集并检查 metadata。
+- **Why**：schema 兼容性不能只靠静态字典推测。
+- **How**：确认 12/12/`(5,10,4)`、轴 names、两路 480×640×3 视频和 30 fps，并实际向临时 LeRobot v3 Episode buffer 写入一帧矩阵张量。
+
+#### 16. `gello/cameras/realsense_camera.py`、`gello/zmq_core/camera_node.py`、`experiments/launch_camera_nodes.py`
+
+- **What**：让两路 RealSense 在服务绑定前完成预热，增加有界请求、明确错误、父子进程监视和完整清理。
+- **Why**：旧服务会把空闲等待打印成 `Timeout in Camera Server`；设备枚举成功但不出帧时，主控又会无限等在第一次观测；异常退出还可能留下占用 5000/5001 的孤儿进程。
+- **How**：
+  - 每个子进程先读取一帧 RGB/depth，成功后才绑定对应端口；预期日志包含 `Camera warmup passed` 和两种 shape；
+  - 客户端设置 `SNDTIMEO` / `RCVTIMEO=6000 ms` 与 `LINGER=0`，超时错误包含具体 `tcp://host:port`；
+  - 服务端空闲的 1 秒轮询不再打印错误，真实相机读取异常会以结构化错误返回客户端；
+  - 父进程监视子进程意外退出；`Ctrl+C` 后 terminate/join 子进程；相机、socket 和 ZMQ Context 都有显式 `close()`。
+
+#### 17. `tests/test_dynamixel_disconnect.py`
+
+- **What**：增加 GELLO 串口断链回归测试。
+- **Why**：本轮实机 FTDI USB 重枚举暴露了后台线程失败没有及时传递到控制线程的风险。
+- **How**：分别模拟 pyserial 异常和连续 5 次 `-3001`，验证读取线程停止且主线程收到明确异常。
+
+#### 18. `scripts/setup_can.sh`、`requirements.txt`、`README.md`
+
+- **What**：提供 CAN 初始化、Conda 依赖声明和新入口提示。
+- **Why**：避免把 sudo 密码写进 SDK 配置，也避免使用者按旧夹爪流程启动。
+- **How**：CAN 以 1 Mbps 手动拉起；Conda requirements 不引入 ROS 2 依赖；README 指向本文档。
+
+### A.5 ROS 2 工作区与删除项
+
+本轮矩阵接入**没有改写** `ros2_hand_ws` 或 `ros2_ffg_ws` 的官方源文件。现有 `linker_hand_sdk` 已根据 `touch_type` 从 O6 读取五指矩阵并发布 `/cb_right_hand_matrix_touch`；融合层订阅并严格校验该 topic 即可，无需再创建 SDK/CAN 连接。
+
+| 删除项 | 删除原因 | 当前替代 |
+|---|---|---|
+| 顶层 `linkerhand-python-sdk/` | 旧 Conda 直连 CAN 路线 | `ros2_hand_ws/` |
+| 顶层 `linkerhand_telop_python/` | 旧 FFG 工作区 | `ros2_ffg_ws/` |
+| `gello_linkerhand/ros2_bridge/ffg_zmq_bridge.py` | 只能单向转发 FFG | `ros2_hand_bridge.py` |
+
+原 `gello_software/` 未删除，也不是新流程的运行依赖。
+
+---
+
+## Part B：依赖与环境配置指南
+
+### B.1 环境边界
+
+| 环境 | 运行内容 | 不应安装/运行的内容 |
+|---|---|---|
+| Conda `gello_ffg_linkerhand` | GELLO、UR、相机、ZMQ Wrapper、LeRobot | 不 source ROS，不直接打开 CAN |
+| ROS 2 Jazzy（`ros2_env`） | O6 驱动、FFG 节点、bridge | 不运行 `ur_rtde` 或 LeRobot 主控 |
+
+不要在同一个终端里同时保留 Conda 和 ROS 2 环境。每个终端按 Part C 的初始化状态执行。
+
+### B.2 Conda `gello_ffg_linkerhand`
+
+当前机器已核对的核心包包括：Python 3.11、`lerobot 0.4.4`、`torch 2.8.0`、`ur_rtde 1.6.3`、`pyrealsense2` 和 `pyzmq`。
+
+先只安装本项目本身，不重新解析整套依赖：
+
+```bash
+conda activate gello_ffg_linkerhand
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+python -m pip install -e . --no-deps
+```
+
+检查核心 import：
+
+```bash
+python -c "import lerobot, torch, zmq, pyrealsense2, rtde_control; print(lerobot.__version__)"
+```
+
+只有确实缺包时再补对应项：
+
+```bash
+python -m pip install "lerobot==0.4.4" pyzmq ur-rtde pyrealsense2 torch
+```
+
+Conda 环境不需要 `rclpy`、`python-can`、`python-can-candle`，因为 CAN 已移交给 ROS 2 工作区。
+
+### B.3 ROS 2 Jazzy
+
+先退出 Conda，再激活 ROS 2：
+
+```bash
+conda deactivate
+ros2_env
+python3 --version
+```
+
+O6 CAN 驱动和 bridge 的系统依赖：
+
+```bash
+sudo apt update
+sudo apt install -y can-utils python3-can python3-zmq python3-numpy python3-yaml python3-serial python3-pexpect
+```
+
+FFG 的 Python 依赖在 `ros2_ffg_ws/src/requirements.txt`。先检查现有环境；缺失时再安装：
+
+```bash
+python3 -c "import anytree, colorama, loguru, lxml, numpy, serial, scipy, transforms3d, trimesh, yaml, zmq"
+```
+
+若系统 Python 受 PEP 668 管理，优先使用系统包；确需 pip 时再执行：
+
+```bash
+python3 -m pip install --break-system-packages \
+  -r /home/xiaohei/gello_ffg_linkerhand/ros2_ffg_ws/src/requirements.txt \
+  -r /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand/ros2_bridge/requirements.txt
+```
+
+不建议无条件安装 `ros2_hand_ws` 的完整 requirements，因为其中还包含 GUI、MediaPipe、仿真和 wandb 等本流程不使用的组件。
+
+### B.4 编译两个 ROS 2 工作区
+
+```bash
+conda deactivate
+ros2_env
+cd /home/xiaohei/gello_ffg_linkerhand/ros2_hand_ws
+colcon build --symlink-install
+```
+
+```bash
+conda deactivate
+ros2_env
+cd /home/xiaohei/gello_ffg_linkerhand/ros2_ffg_ws
+colcon build --symlink-install
+```
+
+验证入口：
+
+```bash
+source /home/xiaohei/gello_ffg_linkerhand/ros2_hand_ws/install/setup.bash
+source /home/xiaohei/gello_ffg_linkerhand/ros2_ffg_ws/install/setup.bash
+ros2 pkg executables linker_hand_ros2_sdk
+ros2 pkg executables linkerhand_retarget
+```
+
+至少应看到：
+
+```text
+linker_hand_ros2_sdk linker_hand_sdk
+linkerhand_retarget handretarget
+```
+
+### B.5 设备权限与 CAN
+
+FFG 与 GELLO 的 USB 串口通常都属于 `root:dialout`。现场诊断时当前用户尚未加入 `dialout`；设备重插后 udev 会恢复默认的 `0660` 权限，即使前一次执行过 `chmod 666` 也会再次失去访问权。永久修复为：
+
+```bash
+sudo usermod -aG dialout xiaohei
+```
+
+执行后必须注销桌面会话并重新登录，再确认：
+
+```bash
+groups xiaohei
+ls -l /dev/serial/by-id/
+```
+
+在重新登录前，临时调试可以对实际设备授权：
+
+```bash
+sudo chmod 666 /dev/ttyUSB0
+sudo chmod 666 /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+```
+
+GELLO 正式命令始终使用 `/dev/serial/by-id/...FTBTJFYI...`，不要固定写 `/dev/ttyUSB1` 或 `/dev/ttyUSB2`。FTDI 重插后内核编号会变化，但 `by-id` 软链接会跟随新编号。
+
+CAN 在启动 O6 前由 `scripts/setup_can.sh` 拉起。任何 `.env` 或 SDK 配置中都不需要保存 sudo 密码。
+
+### B.6 USB 实物拓扑与推荐接法
+
+本节中的“电脑 USB 3.0 长方形接口”正确名称是 **USB-A 3.0**，不是 USB-B。GELLO 设备端虽然是 USB-C，但当前 FTDI 实际按 USB 2.0 `480M` 枚举，因此可以用优质的 USB-A → USB-C **数据线**直连电脑；不能使用只能充电的线。
+
+2026-07-22 本机 `lsusb -t` 实测拓扑为：
+
+| 设备 | 路径/上层 | 协商速率 | 判断 |
+|---|---|---:|---|
+| D415 | `4-1`，主机端口直连 | `5000M` | 正常 USB 3 |
+| D435 | `4-2.2`，经一层 USB 3 Hub | `5000M` | 当前带宽正常 |
+| O6 / PCAN-USB | `1-1.3`，Genesys USB 2 Hub | `12M` | 对 CAN 适配器属正常 |
+| GELLO / FTDI | `1-1.4`，与 PCAN 共用 Hub | `480M` | 带宽足够，但曾在此路径发生 `-71` 断链 |
+| 鼠标接收器 | USB 2 Hub | `12M` | 低带宽 |
+
+FFG 未接入这次快照，但它也是低带宽 USB 串口设备。因此不需要、也不建议把所有设备都接到同一个拓展坞。当前设备的推荐分配是：
+
+| 物理接口 | 推荐设备 | 原因 |
+|---|---|---|
+| 电脑 USB-A 3.0 #1 | D415 腕部相机 | 高带宽，且线缆会随机械臂运动，直连更稳定 |
+| 电脑 USB-A 3.0 #2 | GELLO（USB-A → USB-C 数据线） | 把鼠标移到拓展坞，让曾出现 `USB -71` 的 FTDI 脱离共享 Hub |
+| 电脑 USB-C | 外接显示器 | 保持当前接法 |
+| 拓展坞 USB 3.0 数据口 | D435 全局相机 | 相机固定不动；必须保持 `5000M` 协商速率 |
+| 拓展坞其余数据口 | O6 / PCAN、FFG、鼠标接收器 | 三者都是低带宽设备，可共享 Hub |
+
+连接图：
+
+```text
+电脑 USB-A 3.0 #1 ── D415
+电脑 USB-A 3.0 #2 ── GELLO（A → C 数据线）
+电脑 USB-C       ── 外接显示器
+
+拓展坞 USB 3.0 ── D435
+拓展坞其余端口 ── O6 / PCAN
+                 ├── FFG
+                 └── 鼠标接收器
+```
+
+D435 放在拓展坞上的前提是：拓展坞的上行链路是真正 USB 3 / 5 Gbps，最好有独立供电。拓展坞上的 USB-C 口只有在明确标注为数据/SuperSpeed 时才能接设备；如果是 `PD IN` 或充电口则不能使用。RealSense 官方建议在带宽极限场景优先直连电脑，必须使用 Hub 时选独立供电型，并使用尽量短、质量可靠的线缆：[RealSense D400 多相机指南](https://dev.realsenseai.com/docs/multiple-depth-cameras-configuration/)、[D400 系列数据手册](https://dev.realsenseai.com/download/42003/)。
+
+如果拓展坞没有独立供电，先按上述接法做全负载测试；只要 D435 出现 `Frame didn't arrive`、USB reset，或在 `lsusb -t` 中降为 `480M`，就应更换为有独立供电的 USB 3 Hub。不要为了让两个相机都直连而重新把 GELLO 放回已出现过 `-71` 的不稳定 Hub；如果拓展坞确实无法稳定承载 D435，应优先增加可靠的独立供电 Hub 或独立 USB 控制器。
+
+重新接线并把所有设备上电后检查：
+
+```bash
+lsusb -t
+journalctl -kf | rg --line-buffered 'FTDI|disconnect|reset|-71|usb'
+```
+
+验收标准：
+
+- D415 和 D435 都显示 `5000M`；任一相机显示 `480M` 都代表已降级到 USB 2，需换端口或线缆；
+- GELLO FTDI 显示 `480M` 正常，PCAN 显示 `12M` 也正常；
+- 持续运行时内核日志不再出现 `-71`、`USB disconnect`、相机 reset 或重枚举；
+- 用束固定 USB 接头并做应力释放；USB 数据线不与 GELLO/O6 电机电源线、UR5 动力线长距离并行捆扎。
+
+### B.7 数据集兼容性
+
+以下数据不能使用同一个 `repo_id` 追加：
+
+- 原夹爪版：state/action 7 维；
+- 上一版 ROS 融合：touch 6 维摘要；
+- 旧方案：touch 20 维 `get_force`；
+- **当前默认方案：touch shape 为 `(5,10,4)` 的矩阵**；
+- `--no-touch` 方案：没有 `observation.touch`。
+
+代码会在追加前检查 schema 并拒绝混写。不要手工修改旧数据集 metadata 来绕过检查。
+
+---
+
+## Part C：完整操作与启动步骤
+
+正常运行需要 **6 个长期终端**：3 个 ROS 2 终端和 3 个 Conda 终端。另开一个诊断终端是可选项。
+
+本机实物参数已经确认，后续命令直接使用以下值：
+
+| 设备 | 当前参数 |
+|---|---|
+| UR5-CB3 | `192.168.12.111` |
+| GELLO | `/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0` |
+| FFG 右手接收器 | `/dev/ttyUSB0` |
+
+### C.1 第一次启动前确认设备
+
+```bash
+ip -brief link
+ls -l /dev/serial/by-id/
+rs-enumerate-devices -s
+```
+
+当前相机脚本中的序列号映射是：
+
+- D415 wrist：`204222068556` → TCP 5000；
+- D435 base：`239122070951` → TCP 5001。
+
+实物序列号不一致时，先修改 `experiments/launch_camera_nodes.py` 的 `CAMERA_MAP`，不要带着错误相机映射开始采集。
+
+### Terminal 1：ROS 2 双向 bridge（最先启动）
+
+初始状态：退出 Conda，只激活 ROS 2 Jazzy。
+
+```bash
+conda deactivate
+ros2_env
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+python3 ros2_bridge/ros2_hand_bridge.py
+```
+
+正常时会看到 6010、6011、6012 三个端口以及 `touch(matrix)=/cb_right_hand_matrix_touch`。此时 O6 和 FFG 尚未启动，短暂提示缺少 `O6 matrix_touch publisher` 等连接属于正常现象。协议已升级到 v3，必须停止所有旧 bridge/Terminal 5/Terminal 6 后再按顺序重启。
+
+### Terminal 2：Linker Hand O6 ROS 2 驱动
+
+初始状态：退出 Conda，激活 ROS 2，并 source `ros2_hand_ws`。
+
+```bash
+conda deactivate
+ros2_env
+source /home/xiaohei/gello_ffg_linkerhand/ros2_hand_ws/install/setup.bash
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+```
+
+先让手和机械臂周围无人员、无障碍物，再拉起 CAN：
+
+```bash
+bash scripts/setup_can.sh can0 1000000
+```
+
+启动 O6：
+
+```bash
+ros2 run linker_hand_ros2_sdk linker_hand_sdk --ros-args \
+  -p hand_type:=right \
+  -p hand_joint:=O6 \
+  -p is_touch:=true \
+  -p can:=can0 \
+  -p modbus:=None \
+  -r /cb_right_hand_control_cmd:=/gello/right_hand_control_cmd
+```
+
+最后一行 remap 不能省略。否则 FFG 会绕过 gello 直接命令 O6，同时 bridge 发送的策略/回放命令无法可靠接管。
+
+启动日志要留意 `touch_type`。当前实机走矩阵触觉分支，ROS 图中必须出现 `/cb_right_hand_matrix_touch` publisher；没有 `/cb_right_hand_force` 是硬件类型决定的正常结果。bridge 的 matrix subscription 也会触发手驱动持续读取五指矩阵。
+
+### Terminal 3：FFG 右手套 retarget
+
+初始状态：退出 Conda，激活 ROS 2，并 source `ros2_ffg_ws`。
+
+```bash
+conda deactivate
+ros2_env
+source /home/xiaohei/gello_ffg_linkerhand/ros2_ffg_ws/install/setup.bash
+sudo chmod 666 /dev/ttyUSB0
+```
+
+首次运行或重新佩戴后标定：
+
+```bash
+ros2 run linkerhand_retarget handretarget --ros-args \
+  -p ports:="[/dev/ttyUSB0]" \
+  -p auto_scan:=false \
+  -p calibration:=true
+```
+
+已有可靠标定缓存且佩戴位置未变时，可把 `calibration` 改为 `false`。不确定串口时可临时自动扫描：
+
+```bash
+ros2 run linkerhand_retarget handretarget --ros-args \
+  -p auto_scan:=true \
+  -p calibration:=true
+```
+
+`ros2_ffg_ws` 的 `base_config.yml` 应保持：
+
+```yaml
+system:
+  motion_type: linkerforce
+  robotname_r: o6
+```
+
+### Terminal 4：D415 + D435 相机服务
+
+初始状态：只激活 Conda，不 source ROS。
+
+```bash
+conda activate gello_ffg_linkerhand
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+python experiments/launch_camera_nodes.py
+```
+
+两个子进程都应先预热成功，再绑定服务。正常日志类似：
+
+```text
+Camera warmup passed for device 204222068556: rgb=(480, 640, 3), depth=(480, 640, 1)
+Camera Server Binding to tcp://127.0.0.1:5000, Camera: RealSenseCamera(...)
+Starting camera server on port 5000 for device 204222068556
+Camera warmup passed for device 239122070951: rgb=(480, 640, 3), depth=(480, 640, 1)
+Camera Server Binding to tcp://127.0.0.1:5001, Camera: RealSenseCamera(...)
+Starting camera server on port 5001 for device 239122070951
+```
+
+两台相机的日志顺序可能互换。没有客户端请求时服务保持安静是正常现象；不应再周期性打印空闲 `Timeout in Camera Server`。若预热阶段报 `Frame didn't arrive within 5000`，按附录 C 的 RealSense 步骤处理，不能继续启动主控。
+
+### Terminal 5：UR5 + O6 follower 服务
+
+初始状态：只激活 Conda，不 source ROS。
+
+```bash
+conda activate gello_ffg_linkerhand
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+python experiments/launch_nodes.py \
+  --robot ur_linkerhand \
+  --robot-ip 192.168.12.111
+```
+
+该进程只用 `ur_rtde` 控制 UR；O6 命令和状态经 6011/6012 通信，不会打开 `can0`。
+
+### Terminal 6：遥操主控与 LeRobot 采集
+
+初始状态：只激活 Conda，不 source ROS。
+
+如果还没有完成 B.5 的 `dialout` 永久配置，先给 GELLO 串口临时读写权限；每次设备重插或重启后若权限恢复，需要重新执行：
+
+```bash
+sudo chmod 666 /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+```
+
+更推荐长期把当前用户加入 `dialout`；`chmod 666` 只作为当前会话的临时启动步骤。
+
+#### 首次部署时检查 GELLO offsets
+
+这一步建议在以下情况执行：第一次部署、GELLO 机械结构拆装、Dynamixel 更换或编码器零位发生变化。参数已验证且硬件没有变化时，**不需要每次启动遥操都运行**。
+
+先把 GELLO 六关节准确摆到已知姿态：
+
+```text
+[0, -1.57, 1.57, -1.57, -1.57, 0] rad
+```
+
+然后执行：
+
+```bash
+conda activate gello_ffg_linkerhand
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+python scripts/gello_get_offset.py \
+  --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
+  --joint-signs 1 1 -1 1 1 1 \
+  --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+  --no-gripper
+```
+
+这里必须加 `--no-gripper`：当前遥操代码只读取 GELLO 的 1～6 号关节，旧夹爪第 7 维已经废弃。脚本只打印计算结果，不会自动修改 `gello/agents/gello_agent.py`。
+
+当前 `gello_agent.py` 中这个端口对应 `Left UR`，预期配置为：
+
+```python
+joint_offsets = (
+    1 * np.pi / 2,
+    3 * np.pi / 2,
+    2 * np.pi / 2,
+    2 * np.pi / 2,
+    2 * np.pi / 2,
+    2 * np.pi / 2,
+)
+joint_signs = (1, 1, -1, 1, 1, 1)
+```
+
+因此输出中的 `best offsets function of pi` 应与下面同一组相位一致：
+
+```text
+[1*np.pi/2, 3*np.pi/2, 2*np.pi/2, 2*np.pi/2, 2*np.pi/2, 2*np.pi/2]
+```
+
+若只相差整数个 `2π`，先检查 Dynamixel 多圈读数和启动时的角度解包；若不是 `2π` 等价差异，先确认 GELLO 是否真的摆在上述姿态、端口是否选对，确认无误后再决定是否更新 `PORT_CONFIG_MAP`，不要直接带着不一致参数启动 UR。
+
+#### UR5 起始姿态的真实逻辑
+
+遥操主控代码的 `start_joints` 默认值是 `None`，所以它**不会默认命令 UR5 去到** `[0, -1.57, 1.57, -1.57, -1.57, 0]`。
+
+启动时实际发生的是：
+
+1. follower 先读取 UR5 当前真实关节位置；
+2. 主控读取 GELLO 当前输出的六关节目标；
+3. 若任一关节差值大于 `0.5 rad`，程序拒绝启动并要求重新摆位；
+4. 若差值在阈值内，程序从 UR5 当前姿态渐进插值到 **GELLO 当前姿态**；步数为 `ceil(max_error / 0.01)`，所以每个关节每步变化不超过 `0.01 rad`；
+5. 所以 UR 最终跟随的是启动瞬间的 GELLO 姿态，并不是代码中硬编码的固定 home pose。
+
+建议启动前把 **UR5 和 GELLO 都人工摆到** `[0, -1.57, 1.57, -1.57, -1.57, 0]` 附近，并在主控命令中显式传 `--start-joints`。这个参数用于 GELLO 的 `2π` 角度解包，使其读数落在已知姿态附近；它本身仍不会直接命令 UR5 运动。
+
+第一次必须先做不采集联调：
+
+```bash
+conda activate gello_ffg_linkerhand
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+python experiments/run_teleop_linkerhand.py \
+  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+  --start-joints 0 -1.57 1.57 -1.57 -1.57 0
+```
+
+纯遥操会等待 FFG 目标和 O6 实际状态，但不会因为没有触觉而阻止运动。启动阶段应依次看到：
+
+```text
+[run_teleop] ROS 2 输入就绪。
+[run_teleop] 读取两路相机与 follower 初始观测 ...
+[run_teleop] 初始观测就绪，校验 12 维控制链路 ...
+[run_teleop] 机械臂移动到 GELLO 起始位姿 ...
+[run_teleop] UR 当前关节:    [...]
+[run_teleop] GELLO 目标关节: [...]
+Start 🚀🚀🚀
+```
+
+`ROS 2 输入就绪` 不是控制循环已经开始；如果下一行迟迟不出现，应检查相机或 follower。确认 UR、O6、两路相机方向都正确后停止。
+
+确认纯遥操后，直接使用当前默认的矩阵触觉 schema 采集：
+
+```bash
+python experiments/run_teleop_linkerhand.py \
+  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+  --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
+  --use-save-interface \
+  --repo-id local/ur5_linkerhand_matrix_touch_dataset \
+  --fps 30 \
+  --task-name "pick up the cube"
+```
+
+启动检查会同时等待：FFG 命令、O6 实际状态、O6 `matrix_touch` 触觉。只有收到五个 `10×4`、数值合法且新鲜的矩阵后才会开始；录制中断则丢弃当前未完成 Episode。若本次任务明确不记录触觉，才按附录 B 同时给 Terminal 5/6 传 `--no-touch` 并使用独立数据集名。
+
+键盘操作：
+
+- `S`：开始一个 Episode；
+- `Q`：保存当前 Episode 并回到待机；
+- `Esc`：若正在录制则先保存，再退出程序。
+
+### C.2 推荐启动顺序
+
+```text
+Terminal 1 bridge
+    → Terminal 2 O6 驱动
+    → Terminal 3 FFG
+    → Terminal 4 相机
+    → Terminal 5 follower
+    → Terminal 6 先纯遥操，后采集
+```
+
+bridge 先启动可保证 O6 状态和命令链路完整；O6 驱动创建 matrix publisher 时已经有 subscriber，会开始读取并发布完整矩阵。
+
+### C.3 可选诊断终端
+
+初始状态：退出 Conda，只激活 ROS 2；同时 source 手工作区以便节点/类型可见。
+
+```bash
+conda deactivate
+ros2_env
+source /home/xiaohei/gello_ffg_linkerhand/ros2_hand_ws/install/setup.bash
+source /home/xiaohei/gello_ffg_linkerhand/ros2_ffg_ws/install/setup.bash
+```
+
+逐项检查控制链路：
+
+```bash
+ros2 topic hz /cb_right_hand_control_cmd
+ros2 topic hz /cb_right_hand_state
+ros2 topic info /gello/right_hand_control_cmd -v
+```
+
+检查当前矩阵触觉链路：
+
+```bash
+ros2 topic info /cb_right_hand_matrix_touch -v
+ros2 topic hz /cb_right_hand_matrix_touch
+ros2 topic hz /cb_right_hand_matrix_touch_mass
+ros2 topic echo /cb_right_hand_matrix_touch --once
+```
+
+期望关系：
+
+- `/cb_right_hand_control_cmd`：FFG 有 publisher，bridge 有 subscriber；
+- `/gello/right_hand_control_cmd`：bridge 有 publisher，O6 驱动有 remap 后的 subscriber；
+- `/cb_right_hand_state`：O6 驱动有 publisher，bridge 有 subscriber；
+- `/cb_right_hand_matrix_touch`：O6 驱动有 publisher，新版 bridge 有 subscriber；JSON 中五个键都必须是 `10×4`；
+- `/cb_right_hand_force`：0 publisher 且新版 bridge 不订阅，属于预期状态。
+
+### C.4 数据集检查
+
+矩阵触觉方案的默认目录：
+
+```text
+~/.cache/huggingface/lerobot/local/ur5_linkerhand_matrix_touch_dataset/
+```
+
+检查 metadata：
+
+```bash
+conda activate gello_ffg_linkerhand
+python -c "from lerobot.datasets.lerobot_dataset import LeRobotDataset; d=LeRobotDataset('local/ur5_linkerhand_matrix_touch_dataset'); print(d.fps); print(d.meta.features)"
+```
+
+必须确认：
+
+- `observation.state.shape == (12,)`；
+- `action.shape == (12,)`；
+- `observation.touch.shape == (5,10,4)`；
+- `observation.touch.names == ["finger", "row", "column"]`，finger 语义顺序与 0.5 节一致；
+- 两路图像均为 `(480,640,3)`；
+- fps 为 30。
+
+当前 `--no-touch` 数据集则应确认 `observation.touch` **不存在**，其余 state/action、两路图像和 fps 保持上述定义；必须使用 `local/ur5_linkerhand_no_touch_dataset` 等不同的 `repo_id`。
+
+### C.5 正确停止顺序
+
+1. Terminal 6 按 `Esc`，等待 Episode 视频编码完成；
+2. Terminal 5 `Ctrl+C`，停止 UR follower；
+3. Terminal 4 `Ctrl+C`，停止相机；
+4. Terminal 3 `Ctrl+C`，停止 FFG；
+5. 让 O6 回到安全姿态后，Terminal 2 `Ctrl+C`；
+6. Terminal 1 `Ctrl+C`，停止 bridge。
+
+---
+
+## 附录 A：矩阵触觉实现细节（已完成）
+
+### A.1 实机 shape 的依据
+
+当前 O6 的 CAN 类把每指矩阵初始化为 `(10,4)`；历史 ROS 可视化日志在真实数据到达后持续报告 `thumb_matrix: 10×4`。因此融合协议固定为：
+
+```python
+TOUCH_SHAPE = (5, 10, 4)
+TOUCH_DIM = 200
+```
+
+ROS 驱动刚启动时通用占位字典可能短暂为 `12×6` 且值为 `-1`。bridge 会拒绝这种混合/占位帧，直到五个键都变成合法 `10×4`：
+
+```text
+thumb_matrix, index_matrix, middle_matrix, ring_matrix, little_matrix
+```
+
+### A.2 为什么不在 Conda 直接调用 SDK
+
+`ros2_hand_ws` 仍是 `can0` 的唯一所有者。手驱动为了分摊 CAN 阻塞，在不同周期调用五个逐指 getter，再把它们组合成 `/cb_right_hand_matrix_touch`；这些值与 `get_matrix_touch()` 返回的五矩阵一致。融合层订阅该 ROS topic，不在 Conda 再创建 `LinkerHandApi`，也没有修改官方 ROS 驱动源码。
+
+### A.3 bridge 与协议 v3
+
+`ros2_bridge/ros2_hand_bridge.py` 订阅 `std_msgs/msg/String`，解析 JSON 后按下列顺序展平：
+
+```text
+finger-major → row-major → column-major
+thumb → index → middle → ring → little
+```
+
+ZMQ telemetry 同时携带：
+
+```text
+touch:        200 个数值
+touch_shape:  [5, 10, 4]
+touch_source: matrix_touch_raw
+```
+
+`gello/robots/linker_hand.py` 只有在协议版本为 3、shape 完全匹配、数值均在 0～255 且 source time 比上一帧更新时，才恢复 `(5,10,4)` 并置 `hand_touch_ready=true`。任何旧 20 维消息都会被协议版本或 shape 校验拒绝。
+
+### A.4 LeRobot schema
+
+当前 feature 为：
+
+```python
+features["observation.touch"] = {
+    "dtype": "float32",
+    "shape": (5, 10, 4),
+    "names": ["finger", "row", "column"],
+}
+```
+
+默认 `repo_id` 是 `local/ur5_linkerhand_matrix_touch_dataset`。旧 20 维 force、旧 6 维摘要和无触觉数据都不能追加到该目录。每帧写入前还会再次检查三维 shape、有限值和 0～255 范围。
+
+### A.5 性能与完整性
+
+- 每帧是 200 个原始值，ZMQ 传输量远小于两路 RGB；
+- 现场矩阵合值 topic 曾实测约 58 Hz，正式采集时还应同时观察完整矩阵 topic 与 `/cb_right_hand_state` 的频率；
+- LeRobot 默认 30 fps；若完整矩阵实测无法持续达到 30 Hz，应降低 `--fps` 并换新 `repo_id`；
+- 不使用 `/cb_right_hand_matrix_touch_mass` 代替完整矩阵；
+- 传感器结构本身产生的固定补零可以原样保存，通信缺帧、`-1`、错 shape 不能用人工补零掩盖。
+
+---
+
+## 附录 B：可选方案——完全不记录触觉
+
+这个可选方案不需要再改代码，但 follower 和采集主控都建议显式关闭触觉。
+
+Terminal 5：
+
+```bash
+python experiments/launch_nodes.py \
+  --robot ur_linkerhand \
+  --robot-ip 192.168.12.111 \
+  --no-touch
+```
+
+Terminal 6：
+
+```bash
+python experiments/run_teleop_linkerhand.py \
+  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+  --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
+  --use-save-interface \
+  --no-touch \
+  --repo-id local/ur5_linkerhand_no_touch_dataset \
+  --fps 30 \
+  --task-name "pick up the cube"
+```
+
+效果：
+
+- LeRobot features 中完全没有 `observation.touch`；
+- 启动和录制不等待 `matrix_touch`；
+- state/action 仍为 12 维，两路 RGB 仍正常记录；
+- 不能向含旧 force 或当前矩阵触觉的已有数据集追加。
+
+bridge 仍必须运行，因为它还负责 FFG、O6 命令和 O6 实际状态；“不记录触觉”不等于可以关闭 bridge。当前 bridge 仍订阅 matrix topic，所以 `--no-touch` 只改变 readiness 和数据集 schema，不会关闭 ROS 侧矩阵读取。
+
+---
+
+## 附录 C：常见问题排查
+
+### bridge 启动时报 `Context has no such option: HANDLE`
+
+错误发生在 `self.create_timer()`，但根因不是 timer，也不是 `pyzmq` 版本：旧 bridge 在继承 `rclpy.node.Node` 后又执行了 `self._context = zmq.Context()`，覆盖了 rclpy 的内部 Context。rclpy 随后访问 `self._context.handle` 时，ZMQ 把 `handle` 当成一个不存在的 ZMQ option，于是抛出：
+
+```text
+AttributeError: Context has no such option: HANDLE
+```
+
+当前 `ros2_bridge/ros2_hand_bridge.py` 已统一改用 `self._zmq_context` 创建和关闭 ZMQ socket，保留 `Node._context` 给 rclpy。若仍看到完全相同的堆栈，先确认终端运行的是本目录更新后的文件，而不是另一份旧副本：
+
+```bash
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+rg -n '_context|_zmq_context' ros2_bridge/ros2_hand_bridge.py
+python3 ros2_bridge/ros2_hand_bridge.py
+```
+
+### 相机报 `Address already in use`（5000/5001）
+
+原因是已有进程仍在监听该端口，通常是上一次 launcher 的相机子进程没有随父进程退出。它与 RealSense 序列号是否正确无关；同一个 TCP 地址只能由一个服务 bind。
+
+先只读确认占用者：
+
+```bash
+ss -ltnp | grep -E ':(5000|5001)\b'
+lsof -nP -iTCP:5000 -sTCP:LISTEN
+lsof -nP -iTCP:5001 -sTCP:LISTEN
+ps -ef | grep '[l]aunch_camera_nodes.py'
+```
+
+确认 PID 确实属于旧相机服务后，先发送正常终止信号；仅在它拒绝退出时再使用 `-KILL`：
+
+```bash
+kill <旧相机PID>
+# 等待并重新检查；仍不退出时才执行：
+kill -KILL <旧相机PID>
+```
+
+确认两个端口都空闲后，只启动一份 `experiments/launch_camera_nodes.py`。新版父进程会监视两个子进程，并在 `Ctrl+C` 后 terminate/join，正常退出不应再留下端口占用。
+
+### 相机超时：区分“服务空闲”和“RealSense 不出帧”
+
+旧版的 `Timeout in Camera Server` 通常只是 REP socket 一秒内没有客户端请求，单独出现时不代表相机坏了。当前服务已把这种空闲轮询静默处理；真正需要处理的是以下两类新错误：
+
+- launcher 在 `Camera warmup passed` 之前报 `Frame didn't arrive within 5000`：相机已经枚举，但 RealSense pipeline 没收到帧；
+- 主控报 `相机服务请求超时 (tcp://127.0.0.1:5000/5001)`：对应子进程未运行、卡在取帧或已经退出。
+
+先停止所有相机服务，再检查枚举和 USB 链路：
+
+```bash
+rs-enumerate-devices -s
+lsusb -t
+```
+
+本轮两台相机均以 5 Gbps 枚举，但直接 `wait_for_frames()` 都超时，排除了“只是 TCP 没客户端”，也没有证据指向 USB 只协商到 480 Mbps。对 D415 `204222068556` 和 D435 `239122070951` 执行 RealSense 硬件复位后，两台直接取帧分别约 0.67 秒和 0.76 秒恢复，RGB/depth shape 均为 `(480,640,3)` / `(480,640,1)`。
+
+只有在枚举正常但预热仍报收不到帧时，才执行下面的设备复位；运行前必须先停止所有使用这两台相机的进程：
+
+```bash
+conda activate gello_ffg_linkerhand
+python - <<'PY'
+import pyrealsense2 as rs
+
+targets = {"204222068556", "239122070951"}
+for device in rs.context().query_devices():
+    serial = device.get_info(rs.camera_info.serial_number)
+    if serial in targets:
+        print(f"hardware reset: {serial}")
+        device.hardware_reset()
+PY
+sleep 5
+python experiments/launch_camera_nodes.py
+```
+
+若仍失败，再检查 USB 线、端口、供电和是否有其他 RealSense 消费者；不要让主控无限等待第一次观测。
+
+### 打印 `ROS 2 输入就绪` 后没有立即运动
+
+这行只证明两项条件满足：bridge 已收到 FFG 命令、follower 已收到 O6 实际状态。它不代表相机、UR follower、GELLO 串口和起始对齐都已经通过。后续阶段为：
+
+```text
+ROS 2 输入就绪
+  → 读取两路相机与 follower 初始观测
+  → 校验 12 维 action/state
+  → 打印 UR 当前关节和 GELLO 目标关节
+  → 安全插值对齐
+  → Start
+```
+
+- 停在“读取两路相机与 follower 初始观测”：检查 Terminal 4 的两个预热日志、5000/5001，以及 Terminal 5 是否存活；
+- 停在“机械臂移动到 GELLO 起始位姿”：观察打印的两组关节值；超过 `0.5 rad` 会安全拒绝，不能提高阈值硬闯；
+- 已出现 `Start` 后才停止，并伴随 `-3001` 或 `SerialException`：检查 GELLO USB，而不是先重启 UR。
+
+### GELLO 初始化报 `-3001`
+
+`-3001` 是 Dynamixel SDK 的 `COMM_RX_TIMEOUT`：串口本身可能打开成功，但在规定时间内没有收到舵机应答。若 ID 1～6 全部超时，优先检查共同链路：GELLO 主机械臂是否上电、总线电源、FTDI/TTL 线、波特率和端口，而不是同时假设六个舵机都坏了。
+
+本轮第一次 `gello_get_offset.py` 报错的已确认原因就是 **GELLO 主机械臂没有开机**。上电后再运行即可。旧驱动会在 torque 设置失败后仍打印 `Successfully initialized`，因此“成功”与后续 warning 同时出现并不可信；当前驱动必须成功设置 torque 状态并在 2 秒内读到首帧真实关节值，才会报告初始化成功。
+
+还应确认权限和占用：
+
+```bash
+ls -l /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+lsof /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+groups xiaohei
+```
+
+### 遥操运行中报 `SerialException: device ... returned no data`
+
+这条异常来自 GELLO leader 的 FTDI 串口，不是 UR5 的网络连接。本轮内核日志在故障时刻明确记录：
+
+```text
+usb_serial_generic_write_bulk_callback - nonzero urb status: -71
+USB disconnect
+FTDI USB Serial Device converter now attached ...
+```
+
+同日内核日志在约 15:24:50、15:31:15 和 15:33:08 多次出现断开/重连，说明它不是一次孤立的软件超时。其中 `-71` 是 USB protocol error，随后发生 disconnect/reconnect；设备节点由 `ttyUSB1` 变为 `ttyUSB2`。`by-id` 路径仍能指向新节点，但原来的串口文件描述符已经失效，运行中的进程无法自动续接，所以必须安全停止后重新启动遥操。
+
+复现时立即保留证据：
+
+```bash
+journalctl -k --since '10 minutes ago' | grep -E 'FTDI|ttyUSB|disconnect|urb status|-71'
+readlink -f /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+lsof /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+```
+
+本机 FTDI 位于 Bus 1 的 Genesys 480 Mbps Hub 后面，并与 FFG 的 CH340、PCAN 等设备共享 Hub；两台 RealSense 则在另一条 5 Gbps 总线上。现场 `power/control=on`，没有证据表明是 USB autosuspend；故障期间也没有第二个进程持有 FTDI。因此当前优先级应是：
+
+1. 更换短且屏蔽良好的 USB 数据线，固定接头并做好应力释放；
+2. 尽量把 GELLO FTDI 直连主板 USB，或使用可靠的独立供电 Hub，不与多台串口/CAN 适配器共用不稳定 Hub；
+3. 检查 GELLO 舵机电源、USB 地与设备接地，减少电机动作造成的电源跌落和电磁干扰；
+4. 完成 `dialout` 永久权限配置，因为重枚举后的新 `ttyUSB*` 会恢复 `root:dialout 0660`；
+5. 若内核没有断链记录，再用 `lsof` 排查多进程争用，并检查 ModemManager，而不是一开始就禁用系统服务。
+
+代码侧现在会在连续 5 次通信失败或任意串口异常后，把后台读取错误传回主线程，打印安全停止信息并关闭 leader、follower 的 ZMQ 客户端和相机客户端，避免主控继续发送陈旧 GELLO 目标；Terminal 5 的 follower 服务仍需按 C.5 单独停止。但软件 fail-fast 不能修复物理 USB 链路，线缆、供电和接地仍需处理。
+
+### 如何确认“UR 不动”是不是 UR5 断连
+
+先看 GELLO 异常来自哪个文件：若堆栈在 `serialposix.py`、`DynamixelSDK` 或 `gello/dynamixel/driver.py`，它描述的是 leader 串口。再对 UR 做只读检查：
+
+```bash
+printf 'robotmode\nsafetymode\nrunning\nquit\n' | nc -w 2 192.168.12.111 29999
+ss -tnp | grep -E '192\.168\.12\.111|:6001'
+```
+
+本次进入控制前打印的 UR 与 GELLO 分别约为 `[0,-1.571,1.571,-1.571,-1.571,0]` 和 `[0.041,-1.601,1.591,-1.614,-1.583,0.011]`，最大偏差仅约 `0.043 rad`，所以起始检查正确通过并进入 `Start`；数秒后才出现串口 warning，也进一步说明故障不在起始对齐。
+
+故障后实测 UR Dashboard 仍返回 `RUNNING`、`NORMAL`、program running，follower 的 6001 请求和 UR 状态读取也正常。此时 UR 已移动到约 `[-0.055,-1.643,1.477,-1.621,-1.387,-0.052]`，因此 UR 不再动是 leader 数据源断了，而不是 UR RTDE 断开。重新启动前应读取 **当时的 UR 当前关节**，把 GELLO 摆到接近它的位置，再通过 `0.5 rad` 检查；不要假设 UR 仍在最初的 `[0,-1.57,1.57,-1.57,-1.57,0]`。
+
+### bridge 仍警告 `O6 get_force publisher`
+
+新版 bridge 已经没有 force subscription；诊断项应显示 `O6 matrix_touch publisher`。如果仍看到：
+
+```text
+[WARN] ... O6 get_force publisher
+```
+
+说明运行的是旧 v2 进程或另一份旧脚本。停止 Terminal 1、5、6，确认源码后一起重启：
+
+```bash
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+rg -n 'PROTOCOL_VERSION|matrix_touch_topic|_matrix_touch_sub' \
+  gello/hand_io.py ros2_bridge/ros2_hand_bridge.py
+```
+
+应看到协议版本 3 和 `/cb_right_hand_matrix_touch`，不应再尝试把矩阵 topic remap 成 force topic。
+
+### 采集启动提示“未收到 O6 matrix_touch 触觉”
+
+原因优先级：
+
+1. O6 启动时漏了 `-p is_touch:=true`；
+2. O6 驱动、bridge 或 Terminal 5 未按新协议重启；
+3. bridge 的 `--matrix-touch-topic` 被改成了错误名字；
+4. 驱动刚启动，五指仍混有 `12×6/-1` 占位值，尚未全部更新为 `10×4`；
+5. 实际消息缺少某个 finger key、shape 改变、数值越界或 CAN 通信中断。
+
+检查：
+
+```bash
+ros2 topic list | rg 'cb_right_hand'
+ros2 topic info /cb_right_hand_matrix_touch -v
+ros2 topic hz /cb_right_hand_matrix_touch
+ros2 topic echo /cb_right_hand_matrix_touch --once
+ros2 topic echo /cb_right_hand_info --once
+```
+
+正常 JSON 必须同时有 `thumb_matrix`、`index_matrix`、`middle_matrix`、`ring_matrix`、`little_matrix`，每个都是 10 行 × 4 列且值在 0～255。bridge 若拒绝消息，会直接打印缺键、行数、列数或非法数值原因。
+
+### bridge 报 matrix shape 不是 `(5,10,4)`
+
+通用 SDK 的初始占位矩阵可能是 `12×6`，启动早期短暂拒绝属于预期；五指更新完成后应稳定为 `10×4`。若持续收到其他 shape，不要截断、补齐或强制 reshape：先核对实机型号、SN/touch_type 和 ROS 原始消息。只有确认硬件布局真的改变后，才能同步更新 `TOUCH_SHAPE`、协议测试和 LeRobot schema，并使用全新 `repo_id`。
+
+### 旧 20/24 维 force 消息还能否使用
+
+不能接入当前协议。v3 已移除 force subscription 和 `normalize_force_touch()`；旧 20/24 维数据集可保留读取，但不能追加当前矩阵帧。若某个进程发送协议 v2 或 20 维 touch，新 Wrapper 会明确拒绝，而不是猜测转换关系。
+
+### bridge 报 `O6 remapped command subscriber` 未连接
+
+原因：O6 驱动未启动，或启动命令缺少 remap。
+
+确认 Terminal 2 含：
+
+```text
+-r /cb_right_hand_control_cmd:=/gello/right_hand_control_cmd
+```
+
+### `ModuleNotFoundError: No module named 'zmq'`
+
+原因：`pyzmq` 只装在 Conda，ROS 2 系统 Python看不到。
+
+```bash
+sudo apt install -y python3-zmq
+```
+
+### 主控提示未收到 O6 实际状态
+
+检查 CAN、O6 电源、驱动和 topic：
+
+```bash
+ip -details link show can0
+ros2 topic hz /cb_right_hand_state
+```
+
+不要同时启动其他 Python 或 ROS 手驱动占用同一 CAN 接口。
+
+### 主控提示未收到 FFG 命令
+
+```bash
+ros2 topic hz /cb_right_hand_control_cmd
+ls -l /dev/serial/by-id/
+groups "$USER" | grep dialout
+```
+
+确认 FFG 配置中的 `motion_type: linkerforce`、`robotname_r: o6`，并重新做标定。
+
+### LeRobot 拒绝追加 shape/names/fps 不一致
+
+这是预期保护。换一个新的 `--repo-id`，不要手工修改 metadata。旧 6 维摘要、旧 20/24 维 `get_force` 和无触觉数据集，都不能追加当前 `(5,10,4)` 矩阵触觉帧。
+
+### GELLO 自动选错串口
+
+GELLO 和 FFG 都可能出现在串口列表中。正式运行必须使用稳定的 `/dev/serial/by-id/...` 并显式传 `--gello-port`，不要依赖扫描到的第一个设备。
+
+---
+
+## 附录 D：离线验收
+
+Conda 测试：
+
+```bash
+conda activate gello_ffg_linkerhand
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+python -m unittest discover -s tests -v
+python -m compileall -q gello experiments ros2_bridge
+```
+
+2026-07-20 当前结果：Conda 下 `unittest discover` 共 15 项，14 项通过、1 项因 Conda 无 `rclpy` 按设计跳过。测试覆盖 GELLO 断链、协议 v3、五指矩阵的指/行/列顺序、缺键/错 shape/非法数值拒绝、ZMQ Wrapper 三维恢复以及 LeRobot `(5,10,4)` schema 真实写帧。Python 编译检查也已通过。
+
+ROS 2 系统 Python 下另有一项端到端桥接测试：它从 `std_msgs/msg/String` 发布完整矩阵 JSON，经 `ROS2HandBridge` 和 ZMQ 到 `LinkerHandRobot`，校验最终数值和 shape 与原始矩阵完全一致：
+
+```bash
+conda deactivate
+ros2_env
+cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+/usr/bin/python3 -m unittest discover -s tests \
+  -p 'test_ros2_hand_bridge_matrix.py' -v
+```
+
+2026-07-20 当前结果：1 项通过。
+
+若只回归本轮新增的断链行为：
+
+```bash
+python -m unittest discover -s tests -p 'test_dynamixel_disconnect.py' -v
+```
+
+本轮实机/集成验证结果：
+
+- bridge 已能越过 `create_timer()` 启动，不再出现 ZMQ/rclpy Context 冲突；
+- 矩阵触觉 ROS String → bridge → ZMQ → Conda Wrapper 的自动化端到端测试已通过，指序与 `(5,10,4)` shape 保持不变；
+- 两台 RealSense 硬件复位后均能直接取帧；双相机 ZMQ 同时读取约为 0.014 秒和 0.022 秒；
+- 相机 launcher 在 `Ctrl+C` 后未留下子进程，也未继续占用 5000/5001；
+- UR Dashboard 为 `RUNNING` / `NORMAL`，follower 状态读取正常；
+- 起始对齐保护的模拟检查验证：`0.6 rad` 会拒绝，`0.025 rad` 会拆成 3 步；
+- GELLO 的 pyserial 异常与连续 5 次 `-3001` 都能传递到主控制线程。
+
+代码与离线桥接层已完成，仍需完成的实机验收有两项：第一，更换/重布 GELLO USB 线与供电后做持续遥操，确认内核不再出现 `-71` 断链；第二，重启 Terminal 1/5/6 后，用真实 O6 验证五指矩阵持续更新，并向新的 `local/ur5_linkerhand_matrix_touch_dataset` 完成一个 30 fps Episode 的写入和回读。这两项涉及真实硬件运动，本次没有为了测试代码而自动驱动 UR5/O6。
+
+ROS 2 工作区可重新编译确认：
+
+```bash
+conda deactivate
+ros2_env
+cd /home/xiaohei/gello_ffg_linkerhand/ros2_hand_ws
+colcon build --symlink-install
+```
+
+```bash
+conda deactivate
+ros2_env
+cd /home/xiaohei/gello_ffg_linkerhand/ros2_ffg_ws
+colcon build --symlink-install
+```
+
+离线测试不能替代真实硬件验证。首次上机必须先运行“不采集联调”，保持 UR 急停可用、降低速度，并清空机械臂和灵巧手工作区。
+
+---
+
+## 附录 E：本次实采数据格式与真实帧示例
+
+本节对应 2026-07-22 联调采集的数据集：
+
+```text
+/home/xiaohei/.cache/huggingface/lerobot/local/ur5_linkerhand_matrix_touch_dataset
+```
+
+以下内容来自对 `info.json`、Parquet 和两路 MP4 的只读回读。该数据集采用 LeRobot v3.0 格式，`robot_type=ur5_linkerhand_o6`，包含 2 个 Episode、1360 帧、1 个任务，采样率为 30 fps。当前任务文本为 `pick up the cube`。
+
+### E.1 磁盘目录结构
+
+```text
+ur5_linkerhand_matrix_touch_dataset/
+├── data/
+│   └── chunk-000/file-000.parquet
+├── meta/
+│   ├── episodes/chunk-000/file-000.parquet
+│   ├── info.json
+│   ├── stats.json
+│   └── tasks.parquet
+└── videos/
+    ├── observation.images.base/chunk-000/file-000.mp4
+    └── observation.images.wrist/chunk-000/file-000.mp4
+```
+
+- `data/...parquet` 保存 state、action、touch 和各类索引，共 1360 行；
+- `videos/...mp4` 分别保存 base 与 wrist 相机画面，两路均为 AV1、640×480、30 fps、1360 帧；
+- `meta/episodes/...parquet` 保存 Episode 长度、数据行范围、视频时间范围和分 Episode 统计；
+- `meta/tasks.parquet` 将 `task_index=0` 映射为 `pick up the cube`；
+- `meta/info.json` 声明完整 feature schema，`meta/stats.json` 保存全数据集统计量。
+
+两个 Episode 的边界为：
+
+| Episode | 数据集全局索引 | Episode 内帧号 | 帧数 | 时长 | MP4 时间范围 |
+|---:|---|---|---:|---:|---|
+| 0 | `0..825` | `0..825` | 826 | 27.533 s | `[0.000, 27.533)` |
+| 1 | `826..1359` | `0..533` | 534 | 17.800 s | `[27.533, 45.333)` |
+
+### E.2 单帧逻辑数据格式
+
+| 字段 | Parquet / 媒体格式 | LeRobot 读取结果 | 顺序与含义 |
+|---|---|---|---|
+| `observation.state` | `fixed_size_list<float>[12]` | `torch.float32 (12,)` | UR5 实际关节 6 维（rad）+ O6 实际电机值 6 维（0～255） |
+| `action` | `fixed_size_list<float>[12]` | `torch.float32 (12,)` | GELLO 目标 6 维（rad）+ FFG/O6 目标 6 维（0～255） |
+| `observation.touch` | Arrow `Array3D<float>` | `torch.float32 (5,10,4)` | 五指原始矩阵压力值，不归一化、不求和 |
+| `observation.images.base` | AV1 MP4，metadata shape `(480,640,3)` | `torch.float32 (3,480,640)`，范围 0～1 | D435 全局 RGB；从视频按 Episode 偏移和帧时间解码 |
+| `observation.images.wrist` | AV1 MP4，metadata shape `(480,640,3)` | `torch.float32 (3,480,640)`，范围 0～1 | D415 腕部 RGB；从视频按 Episode 偏移和帧时间解码 |
+| `timestamp` | `float32` 标量 | `torch.float32` | Episode 内时间，满足 `timestamp = frame_index / fps` |
+| `frame_index` | `int64` 标量 | `torch.int64` | Episode 内帧号，每个 Episode 从 0 重新开始 |
+| `episode_index` | `int64` 标量 | `torch.int64` | Episode 编号 |
+| `index` | `int64` 标量 | `torch.int64` | 整个数据集内连续递增的全局帧号 |
+| `task_index` | `int64` 标量 | `torch.int64` | 指向 `meta/tasks.parquet` 的任务编号 |
+| `task` | 由 `task_index` 查表得到 | Python `str` | 当前为 `pick up the cube`，不是 `data` Parquet 的独立列 |
+
+`observation.state` 和 `action` 的 12 维顺序固定为：
+
+```text
+[
+  shoulder_pan, shoulder_lift, elbow,
+  wrist_1, wrist_2, wrist_3,
+  thumb_flex, thumb_abad, index_flex,
+  middle_flex, ring_flex, pinky_flex
+]
+```
+
+`observation.touch` 的三个轴固定为：
+
+```text
+axis 0 / finger: [thumb, index, middle, ring, little]
+axis 1 / row:    0..9
+axis 2 / column: 0..3
+```
+
+图像不是逐帧作为大数组写入 `data` Parquet。LeRobot 先根据 `episode_index` 找到对应视频段，再用 `timestamp` 解码 base/wrist 帧，并把磁盘上的 HWC 图像转换成训练常用的 CHW 浮点张量。
+
+### E.3 一条真实数据示例
+
+下例来自数据集全局 `index=684`，即 Episode 0 的 `frame_index=684`。state/action 小数仅为文档显示而保留 4 位；触觉矩阵值、索引和任务均来自该真实帧。
+
+```json
+{
+  "index": 684,
+  "episode_index": 0,
+  "frame_index": 684,
+  "timestamp": 22.8,
+  "task_index": 0,
+  "task": "pick up the cube",
+  "observation.state": [
+    -0.3617, -1.9568, 2.1123, -1.9480, -1.8262, 1.4390,
+    73.0, 47.0, 58.0, 49.0, 36.0, 27.0
+  ],
+  "action": [
+    -0.4372, -1.8501, 1.9805, -1.9113, -1.7748, 1.3837,
+    70.0, 48.0, 58.0, 49.0, 36.0, 27.0
+  ],
+  "observation.touch": {
+    "shape": [5, 10, 4],
+    "finger_order": ["thumb", "index", "middle", "ring", "little"],
+    "thumb": [
+      [0,   0,   0,  0],
+      [0,   0,   0,  0],
+      [0,  20,   6,  0],
+      [0,  73,  22,  0],
+      [79, 102, 88,  0],
+      [101,113,116, 52],
+      [0,  82,  93,  0],
+      [0,  43,  55, 78],
+      [141,108, 90, 84],
+      [34, 57,  46,  0]
+    ],
+    "index":  [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+    "middle": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+    "ring":   [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+    "little": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+  },
+  "video_lookup": {
+    "observation.images.base": "videos/observation.images.base/chunk-000/file-000.mp4 @ 22.8 s",
+    "observation.images.wrist": "videos/observation.images.wrist/chunk-000/file-000.mp4 @ 22.8 s"
+  }
+}
+```
+
+上面的 `observation.touch` 为便于阅读而按五指名称展开；Parquet 中实际保存的是 shape 为 `(5,10,4)` 的三维张量，而不是带 `thumb/index/...` 键的 JSON object。该帧是在轻力抓取毛巾的场景中采集，只有拇指区域形成了明显压力，其余四指矩阵为 0 反映的是本帧接触力度和接触位置，**不能仅凭这一帧判断其他手指的触觉链路异常**。为保持“真实数据示例”的含义，文档没有向该帧人为填充不存在的非零值。
+
+### E.4 推荐回读方式
+
+当前 Conda 环境中默认 TorchCodec 动态库与已安装的 PyTorch/FFmpeg 组合不兼容；这是本机视频解码依赖问题，不是数据文件损坏。可显式使用已经验证可工作的 `pyav` 后端：
+
+```python
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+dataset = LeRobotDataset(
+    "local/ur5_linkerhand_matrix_touch_dataset",
+    video_backend="pyav",
+)
+
+sample = dataset[684]
+print(sample["observation.state"].shape)        # torch.Size([12])
+print(sample["action"].shape)                   # torch.Size([12])
+print(sample["observation.touch"].shape)        # torch.Size([5, 10, 4])
+print(sample["observation.images.base"].shape)  # torch.Size([3, 480, 640])
+print(sample["observation.images.wrist"].shape) # torch.Size([3, 480, 640])
+print(sample["task"])                           # pick up the cube
+```

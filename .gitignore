@@ -1,0 +1,53 @@
+# Operating-system and editor files
+**/.DS_Store
+**/*.bak
+**/*.swp
+**/*~
+/ros2_hand_ws/src/linkerhand-ros2-sdk/examples/L7/gesture/=12
+
+# Python caches and local environments
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/.hypothesis/
+**/.ipynb_checkpoints/
+**/.mypy_cache/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.tox/
+**/.venv/
+**/venv/
+
+# Test, coverage, and runtime output
+**/.coverage
+**/htmlcov/
+**/outputs/
+**/runs/
+**/wandb/
+**/wandb_logs/
+**/*logs*/
+**/MUJOCO_LOG.TXT
+
+# Runtime calibration scratch data
+/ros2_ffg_ws/src/linkerhand_retarget/linkerhand_retarget/motion/linkerforce/tmp/*
+!/ros2_ffg_ws/src/linkerhand_retarget/linkerhand_retarget/motion/linkerforce/tmp/.gitkeep
+
+# Generated ROS 2 workspace output
+/ros2_ffg_ws/build/
+/ros2_ffg_ws/install/
+/ros2_ffg_ws/log/
+/ros2_hand_ws/build/
+/ros2_hand_ws/install/
+/ros2_hand_ws/log/
+
+# Historical upstream baseline; the integrated runtime does not import it.
+/gello_software/
+
+# Local duplicate of the integration guide; README.md is the canonical copy.
+/gello_linkerhand/integration_summary (副本).md
+
+# Keep the current O6 meshes, but omit roughly 580 MB of meshes for other
+# Linker Hand variants. Their URDF and configuration files remain tracked.
+/ros2_ffg_ws/src/linkerhand_retarget/linkerhand_retarget/assets/robots/hands/linker_hand/*/meshes/**
+!/ros2_ffg_ws/src/linkerhand_retarget/linkerhand_retarget/assets/robots/hands/linker_hand/o6_left/meshes/**
+!/ros2_ffg_ws/src/linkerhand_retarget/linkerhand_retarget/assets/robots/hands/linker_hand/o6_right/meshes/**
