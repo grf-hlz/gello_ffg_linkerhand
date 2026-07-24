@@ -18,8 +18,8 @@ follower         = URWithHandRobot(12 维), 由 experiments/launch_nodes.py --ro
 import os
 import sys
 
-# 确保优先加载本目录(gello_linkerhand)的 gello 包，而非环境里已 `pip install -e`
-# 的 gello_software。这样无需重装、也不破坏原项目即可使用融合后的新代码。
+# 确保优先加载本目录（gello_linkerhand）的 gello 包，避免命中环境中可能
+# 残留的旧版 editable 安装。
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import glob

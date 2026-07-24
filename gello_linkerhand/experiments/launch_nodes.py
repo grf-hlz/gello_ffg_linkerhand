@@ -1,7 +1,7 @@
 import os
 import sys
 
-# 优先加载本目录(gello_linkerhand)的 gello 包, 而非环境里已安装的 gello_software
+# 优先加载本目录（gello_linkerhand）的 gello 包，避免命中环境中可能残留的旧版包。
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dataclasses import dataclass

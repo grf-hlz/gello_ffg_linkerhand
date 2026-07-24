@@ -40,7 +40,7 @@
 /ros2_hand_ws/install/
 /ros2_hand_ws/log/
 
-# Historical upstream baseline; the integrated runtime does not import it.
+# Prevent accidental reintroduction of the removed historical upstream baseline.
 /gello_software/
 
 # Local duplicate of the integration guide; README.md is the canonical copy.

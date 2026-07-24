@@ -37,12 +37,13 @@
 
 | 目录 | 职责 | 是否被运行时使用 |
 |---|---|---|
-| `gello_software/` | 原 GELLO + 旧夹爪框架，作为历史基线保留 | 否；新流程不从这里 import |
 | `gello_linkerhand/` | UR、GELLO、相机、跨环境 Wrapper、LeRobot 数据采集 | 是，Conda 侧主工程 |
 | `ros2_ffg_ws/` | 读取 FFG、标定并映射成 O6 六维目标 | 是，ROS 2 侧手套工作区 |
 | `ros2_hand_ws/` | 独占 `can0`，控制 O6，并发布实际关节和触觉 | 是，ROS 2 侧灵巧手工作区 |
 
 `gello_linkerhand` 与两个 ROS 2 工作区之间没有 Python import 或符号链接；它们通过 ROS topic 和本机 ZMQ 端口通信。旧的 `linkerhand-python-sdk/`、`linkerhand_telop_python/` 已删除，不再是运行依赖。
+
+原 `gello_software/` 是 GELLO + 旧夹爪框架的历史基线；融合后的代码已进入 `gello_linkerhand/`，因此该目录已从工作区删除，后续运行不再依赖它。
 
 ### 0.3 关键设计判断
 
@@ -280,11 +281,12 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 | 删除项 | 删除原因 | 当前替代 |
 |---|---|---|
+| 顶层 `gello_software/` | 原 GELLO + 旧夹爪历史基线，运行时无链接关系 | `gello_linkerhand/` |
 | 顶层 `linkerhand-python-sdk/` | 旧 Conda 直连 CAN 路线 | `ros2_hand_ws/` |
 | 顶层 `linkerhand_telop_python/` | 旧 FFG 工作区 | `ros2_ffg_ws/` |
 | `gello_linkerhand/ros2_bridge/ffg_zmq_bridge.py` | 只能单向转发 FFG | `ros2_hand_bridge.py` |
 
-原 `gello_software/` 未删除，也不是新流程的运行依赖。
+原 `gello_software/` 已删除，不是新流程的运行依赖。
 
 ---
 
