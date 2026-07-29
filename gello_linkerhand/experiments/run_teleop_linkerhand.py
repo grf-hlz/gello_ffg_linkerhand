@@ -1,6 +1,7 @@
 """UR5-CB3 + Linker Hand O6 融合遥操 / 数据采集主控入口。
 
-leader（遥操端）= GELLO 主臂(6 维, 控制 UR5) + FFG 力反馈手套(6 维, 控制 O6 灵巧手)
+leader（遥操端）= GELLO 主臂(6 维 + 夹爪安全按钮, 控制 UR5)
+                  + FFG 力反馈手套(6 维, 控制 O6 灵巧手)
 follower         = URWithHandRobot(12 维), 由 experiments/launch_nodes.py --robot ur_linkerhand 提供
 
 数据流总览见 integration_summary.md。本脚本运行在 conda `gello_ffg_linkerhand` 环境。
@@ -37,6 +38,7 @@ from gello.agents.ffg_glove_agent import (
 )
 from gello.env import RobotEnv
 from gello.hand_io import DEFAULT_BRIDGE_HOST, DEFAULT_GLOVE_PORT, O6_SAFE_OPEN
+from gello.utils.arm_safety import DEFAULT_ARM_MAX_STEP_RAD
 from gello.zmq_core.robot_node import ZMQClientRobot
 from gello.zmq_core.camera_node import ZMQClientCamera
 
@@ -55,7 +57,7 @@ class Args:
     base_camera_port: int = 5001
     hz: int = 100
 
-    # GELLO 主臂（控制 UR5 的 6 个关节；夹爪维已废弃）
+    # GELLO 主臂（六关节控制 UR5；夹爪仅作为暂停/恢复安全按钮）
     gello_port: Optional[str] = None
     start_joints: Optional[Tuple[float, ...]] = None  # UR 6 维, 用于 GELLO 偏移对齐
 
@@ -72,11 +74,16 @@ class Args:
     task_name: str = "UR5 + LinkerHand O6 Teleoperation Task"
     no_touch: bool = False  # 关闭 (5,10,4) 矩阵触觉采集
 
+    # UR5 安全回位：每个 100 Hz 控制周期的单关节最大目标变化
+    arm_reset_max_step_rad: float = DEFAULT_ARM_MAX_STEP_RAD
+
     mock: bool = False
 
     def __post_init__(self):
         if self.start_joints is not None:
             self.start_joints = np.array(self.start_joints)
+        if self.arm_reset_max_step_rad <= 0:
+            raise ValueError("--arm-reset-max-step-rad 必须大于 0")
 
 
 def _build_arm_agent(args: Args):
@@ -86,9 +93,9 @@ def _build_arm_agent(args: Args):
         return DummyAgent(ARM_DOFS)
 
     from gello.agents.gello_agent import (
+        GelloArmButtonAgent,
         GelloAgent,
         PORT_CONFIG_MAP,
-        DynamixelRobotConfig,
     )
 
     gello_port = args.gello_port
@@ -102,17 +109,25 @@ def _build_arm_agent(args: Args):
         f"端口 {gello_port} 不在 PORT_CONFIG_MAP 中, 请在 gello/agents/gello_agent.py 补充标定配置"
     )
     base = PORT_CONFIG_MAP[gello_port]
-    # 关键：复用原 UR 的关节标定，但 gripper_config=None → 去掉第 7 维夹爪，只剩 6 维臂
-    arm_cfg = DynamixelRobotConfig(
-        joint_ids=base.joint_ids,
-        joint_offsets=base.joint_offsets,
-        joint_signs=base.joint_signs,
-        gripper_config=None,
+    if base.gripper_config is None:
+        raise ValueError(
+            f"端口 {gello_port} 没有 gripper_config，无法启用 UR5 暂停安全按钮"
+        )
+
+    print(
+        "[run_teleop] GELLO 通信隔离："
+        f"六轴 IDs={tuple(base.joint_ids)} 使用 30 Hz 位置专用读取；"
+        f"夹爪 ID={base.gripper_config[0]} 使用 10 Hz 独立容错读取。"
     )
-    return GelloAgent(
-        port=gello_port,
-        dynamixel_config=arm_cfg,
-        start_joints=args.start_joints,
+    # 夹爪闭合沿产生安全切换事件；GelloArmButtonAgent 对
+    # CombinedArmHandAgent 仍只输出前六维机械臂目标。
+    return GelloArmButtonAgent(
+        GelloAgent(
+            port=gello_port,
+            dynamixel_config=base,
+            start_joints=args.start_joints,
+            gripper_read_optional=True,
+        )
     )
 
 
@@ -216,6 +231,9 @@ def _move_arm_to_start(
 
 
 def main(args: Args):
+    keyboard_interface = None
+    save_interface = None
+
     # follower（UR5+O6）与相机客户端
     if args.mock:
         from gello.robots.robot import PrintRobot
@@ -265,7 +283,23 @@ def main(args: Args):
         if not args.mock and not _move_arm_to_start(env, agent):
             return
 
-        save_interface = None
+        from gello.data_utils.keyboard_interface import KBReset
+        from gello.utils.arm_safety import ArmSafetyController
+
+        keyboard_interface = KBReset()
+        arm_safety_controller = ArmSafetyController(
+            max_step_rad=args.arm_reset_max_step_rad
+        )
+        print(
+            "[run_teleop] 安全控制已启用（初始状态：FOLLOWING）：\n"
+            "  GELLO 夹爪第一次按下：UR5 原地暂停\n"
+            "  GELLO 夹爪再次按下：UR5 先回安全姿态，再限速恢复跟随\n"
+            "  Space：任何状态下回安全姿态，并保持暂停\n"
+            f"  回位/衔接限幅：{args.arm_reset_max_step_rad:.3f} rad/周期"
+            f"（{args.hz} Hz 下理论上限约 "
+            f"{args.arm_reset_max_step_rad * args.hz:.2f} rad/s）"
+        )
+
         if args.use_save_interface:
             from gello.utils.control_utils import LeRobotSaveInterface
 
@@ -274,15 +308,30 @@ def main(args: Args):
                 fps=args.fps,
                 task_name=args.task_name,
                 collect_touch=not args.no_touch,
+                kb_interface=keyboard_interface,
             )
 
         from gello.utils.control_utils import run_control_loop
 
-        run_control_loop(env, agent, save_interface, use_colors=True)
+        run_control_loop(
+            env,
+            agent,
+            save_interface,
+            use_colors=True,
+            keyboard_interface=keyboard_interface,
+            arm_safety_controller=arm_safety_controller,
+            arm_toggle_source=getattr(
+                arm_agent, "consume_gripper_press", None
+            ),
+        )
     except Exception as exc:
         print(f"\n[run_teleop] ❌ 遥操已安全停止: {exc}")
         raise
     finally:
+        if save_interface is not None:
+            save_interface.close()
+        if keyboard_interface is not None:
+            keyboard_interface.close()
         agent.close()
         close_robot = getattr(robot_client, "close", None)
         if close_robot is not None:

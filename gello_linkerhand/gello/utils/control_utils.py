@@ -1,9 +1,12 @@
 """Shared utilities for robot control loops."""
 
 import datetime
+import fcntl
+import json
+import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import torch
@@ -79,6 +82,7 @@ class SaveInterface:
         data_dir: str = "data",
         agent_name: str = "Agent",
         expand_user: bool = False,
+        kb_interface: Optional[Any] = None,
     ):
         """Initialize save interface.
 
@@ -89,7 +93,9 @@ class SaveInterface:
         """
         from gello.data_utils.keyboard_interface import KBReset
 
-        self.kb_interface = KBReset()
+        self._owns_keyboard = kb_interface is None
+        self.kb_interface = KBReset() if kb_interface is None else kb_interface
+        self._closed = False
         self.data_dir = Path(data_dir).expanduser() if expand_user else Path(data_dir)
         self.agent_name = agent_name
         self.save_path: Optional[Path] = None
@@ -98,7 +104,12 @@ class SaveInterface:
         print("  S: Start recording")
         print("  Q: Stop recording")
 
-    def update(self, obs: Dict[str, Any], action: np.ndarray) -> Optional[str]:
+    def update(
+        self,
+        obs: Dict[str, Any],
+        action: np.ndarray,
+        keyboard_state: Optional[str] = None,
+    ) -> Optional[str]:
         """Update save interface and handle saving.
 
         Args:
@@ -111,7 +122,11 @@ class SaveInterface:
         from gello.data_utils.format_obs import save_frame
 
         dt = datetime.datetime.now()
-        state = self.kb_interface.update()
+        state = (
+            self.kb_interface.update()
+            if keyboard_state is None
+            else keyboard_state
+        )
 
         if state == "start":
             dt_time = datetime.datetime.now()
@@ -132,6 +147,16 @@ class SaveInterface:
             raise ValueError(f"Invalid state {state}")
 
         return None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if self._owns_keyboard:
+            close_keyboard = getattr(self.kb_interface, "close", None)
+            if close_keyboard is not None:
+                close_keyboard()
+        self._closed = True
+
 
 # === 维度约定（与 URWithHandRobot / CombinedArmHandAgent 严格一致）===
 # observation.state / action 共 12 维：
@@ -205,6 +230,8 @@ class LeRobotSaveInterface:
         fps: int = 30,
         task_name: str = "UR5 + LinkerHand O6 Teleoperation Task",
         collect_touch: bool = True,
+        kb_interface: Optional[Any] = None,
+        dataset_root: Optional[Path] = None,
     ):
         from gello.data_utils.keyboard_interface import KBReset
         from lerobot.datasets.lerobot_dataset import HF_LEROBOT_HOME, LeRobotDataset
@@ -212,11 +239,15 @@ class LeRobotSaveInterface:
         if fps <= 0:
             raise ValueError("LeRobot fps 必须大于 0")
 
-        self.kb_interface = KBReset()
+        self._owns_keyboard = kb_interface is None
+        self.kb_interface = KBReset() if kb_interface is None else kb_interface
         self.is_recording = False
         self.task_name = task_name
         self.collect_touch = collect_touch
         self.fps = int(fps)
+        self.repo_id = repo_id
+        self._dataset_class = LeRobotDataset
+        self._closed = False
         self._frame_period = 1.0 / self.fps
         self._next_frame_monotonic: Optional[float] = None
 
@@ -225,21 +256,137 @@ class LeRobotSaveInterface:
         features = build_lerobot_features(self.collect_touch)
         self.expected_features = features
 
-        dataset_path = Path(HF_LEROBOT_HOME) / repo_id
-        if dataset_path.exists():
-            print(f"\n[LeRobot] 📂 发现已有数据集，开启【追加模式】 ({repo_id})")
-            self.dataset = LeRobotDataset(repo_id)
-            self._validate_existing_dataset()
-        else:
-            print(f"\n[LeRobot] ✨ 创建【全新】数据集 ({repo_id})")
-            self.dataset = LeRobotDataset.create(
-                repo_id=repo_id,
-                fps=fps,
-                features=features,
-                robot_type="ur5_linkerhand_o6",
-            )
+        self.dataset_path = (
+            Path(dataset_root)
+            if dataset_root is not None
+            else Path(HF_LEROBOT_HOME) / repo_id
+        )
+        self._dataset_lock_file = None
+        try:
+            self._acquire_dataset_lock()
+            existing_totals = self._read_existing_dataset_totals()
+            if existing_totals == (0, 0):
+                self._reset_empty_dataset_in_place()
+                print(
+                    "\n[LeRobot] ♻️ 检测到上次中断留下的 "
+                    "0 Episode / 0 Frame 数据集；"
+                    f"已在原目录 {self.dataset_path} 清理未完成缓存并恢复，"
+                    "不会创建 .incomplete-* 目录。"
+                )
+                self._create_dataset()
+            elif self.dataset_path.exists():
+                print(
+                    f"\n[LeRobot] 📂 发现已有数据集，开启【追加模式】 ({repo_id})"
+                )
+                self._open_existing_dataset()
+            else:
+                print(f"\n[LeRobot] ✨ 创建【全新】数据集 ({repo_id})")
+                self._create_dataset()
+        except BaseException:
+            self._release_dataset_lock()
+            if self._owns_keyboard:
+                close_keyboard = getattr(self.kb_interface, "close", None)
+                if close_keyboard is not None:
+                    close_keyboard()
+            raise
 
-        print("操作指南: \n  按 [S] 键开始录制一个 Episode \n  按 [Q] 键停止录制（回到待机）\n  按 [Esc] 键退出程序（若正在录制则先自动保存）")
+        print(
+            "操作指南: \n"
+            "  按 [S] 键开始录制一个 Episode\n"
+            "  按 [Q] 键停止录制（回到待机）\n"
+            "  按 [Space] 键让 UR5 回安全姿态并保持暂停\n"
+            "  按 [Esc] 键退出程序（若正在录制则先自动保存）"
+        )
+
+    def _acquire_dataset_lock(self) -> None:
+        """Prevent two recorder processes from mutating one repo_id."""
+
+        self.dataset_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.dataset_path.parent / f".{self.dataset_path.name}.lock"
+        lock_file = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            lock_file.close()
+            raise RuntimeError(
+                f"数据集 {self.repo_id} 正被另一个采集进程使用；"
+                "请先关闭另一个进程，禁止并发写入同一 repo_id。"
+            ) from exc
+        self._dataset_lock_file = lock_file
+
+    def _release_dataset_lock(self) -> None:
+        lock_file = self._dataset_lock_file
+        if lock_file is None:
+            return
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+            self._dataset_lock_file = None
+
+    def _read_existing_dataset_totals(
+        self,
+    ) -> Optional[tuple[int, int]]:
+        if not self.dataset_path.exists():
+            return None
+        info_path = self.dataset_path / "meta" / "info.json"
+        if not info_path.is_file():
+            return None
+        try:
+            with info_path.open(encoding="utf-8") as info_file:
+                info = json.load(info_file)
+            return int(info["total_episodes"]), int(info["total_frames"])
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+    def _reset_empty_dataset_in_place(self) -> None:
+        """Discard only a verified zero-frame dataset at the same root path."""
+
+        if not self.dataset_path.is_dir():
+            raise RuntimeError(
+                f"0 Episode 数据集路径不是目录: {self.dataset_path}"
+            )
+        # Re-read immediately before removal so this guard also protects
+        # against accidental calls on a dataset containing completed frames.
+        if self._read_existing_dataset_totals() != (0, 0):
+            raise RuntimeError(
+                "仅允许原地恢复 total_episodes=0 且 total_frames=0 的数据集"
+            )
+        shutil.rmtree(self.dataset_path)
+
+    def _create_dataset(self) -> None:
+        self.dataset = self._dataset_class.create(
+            repo_id=self.repo_id,
+            root=self.dataset_path,
+            fps=self.fps,
+            features=self.expected_features,
+            robot_type="ur5_linkerhand_o6",
+        )
+
+    def _open_existing_dataset(self) -> None:
+        """Open a finalized local dataset and prepare its next episode."""
+
+        self.dataset = self._dataset_class(
+            self.repo_id,
+            root=self.dataset_path,
+        )
+        self._validate_existing_dataset()
+
+        # A hard interruption while recording can leave PNGs for the next
+        # unsaved episode. They are not referenced by metadata and must not be
+        # mixed into the next attempt with the same episode index.
+        self.dataset.episode_buffer = self.dataset.create_episode_buffer()
+        self.dataset.clear_episode_buffer(delete_images=True)
+
+    def _save_current_episode(self) -> int:
+        """Save one episode into the currently open LeRobot v3 batch."""
+
+        self.dataset.save_episode()
+        # Keep the writers open for the rest of this collection batch. LeRobot
+        # v3 then appends subsequent episodes to the current Parquet/video file
+        # until its configured size threshold is reached. Esc, normal Ctrl-C,
+        # or close() finalizes the whole batch exactly once.
+        return int(self.dataset.num_episodes)
 
     def _validate_existing_dataset(self) -> None:
         """Refuse to append frames to a dataset with a different v3 schema."""
@@ -369,12 +516,23 @@ class LeRobotSaveInterface:
         self.is_recording = False
         self._next_frame_monotonic = None
 
-    def update(self, obs: Dict[str, Any], action: np.ndarray) -> Optional[str]:
+    def update(
+        self,
+        obs: Dict[str, Any],
+        action: np.ndarray,
+        keyboard_state: Optional[str] = None,
+    ) -> Optional[str]:
         # 每帧调用一次，轮询键盘状态，驱动录制状态机。
         # 状态机流转：
         #   待机(normal) --[S键]--> 录制中(start→save) --[Q键]--> 待机(normal)
         #                                                --[Esc键]--> 退出(quit)
-        state = self.kb_interface.update()
+        if self._closed:
+            raise RuntimeError("LeRobotSaveInterface 已关闭")
+        state = (
+            self.kb_interface.update()
+            if keyboard_state is None
+            else keyboard_state
+        )
 
         inputs_ready, missing_input = self._recording_inputs_ready(obs)
         if self.is_recording and not inputs_ready:
@@ -412,23 +570,65 @@ class LeRobotSaveInterface:
 
         elif state == "normal" and self.is_recording:
             # Q 键按下时触发。将本 Episode 的缓存数据编码落盘（视频编码在此阶段完成，
-            # 可能耗时数秒），然后重置录制标志回到待机。
+            # 可能耗时数秒），但保持当前批次的 writer 打开，让后续 Episode
+            # 按 LeRobot v3 规则合并写入当前 Parquet/MP4。
             print("[LeRobot] ⏹️ 保存当前 Episode (编码视频中)...")
-            self.dataset.save_episode()
+            completed_episodes = self._save_current_episode()
             self.is_recording = False
             self._next_frame_monotonic = None
-            # 视频保存完后，再报一次平安
-            print(f"[LeRobot] ✅ 保存成功！当前数据集总共包含 【{self.dataset.num_episodes}】 条轨迹。")
+            print(
+                "[LeRobot] ✅ Episode 已加入当前采集批次！当前数据集共 "
+                f"【{completed_episodes}】 条轨迹；可继续按 S 录制，"
+                "或按 Esc/Ctrl+C 正常结束批次并统一 finalize。"
+            )
 
         elif state == "quit":
             # Esc 键按下时触发。若正在录制则先保存当前 Episode，再通知控制循环退出。
             if self.is_recording:
                 print("[LeRobot] ⏹️ 保存当前 Episode (编码视频中)...")
-                self.dataset.save_episode()
+                self._save_current_episode()
+                self.is_recording = False
+                self._next_frame_monotonic = None
+            self.close()
             print("[LeRobot] ✅ 退出程序。")
             return "quit"
 
         return None
+
+    def close(self) -> None:
+        """Discard an incomplete episode and finalize all completed data."""
+
+        if self._closed:
+            return
+
+        try:
+            episode_buffer = getattr(self.dataset, "episode_buffer", None)
+            pending_frames = (
+                int(episode_buffer.get("size", 0))
+                if isinstance(episode_buffer, dict)
+                else 0
+            )
+            if pending_frames > 0:
+                print(
+                    "[LeRobot] 中断发生在 Episode 录制中；"
+                    f"丢弃 {pending_frames} 帧未完成数据，保留此前已完成轨迹。"
+                )
+                self.dataset.clear_episode_buffer(delete_images=True)
+            self.dataset.finalize()
+            print(
+                "[LeRobot] ✅ 当前采集批次已 finalize；数据集共 "
+                f"【{int(self.dataset.num_episodes)}】 条轨迹。"
+                "下次可用同一 repo_id 在原目录继续追加。"
+            )
+        finally:
+            self.is_recording = False
+            self._next_frame_monotonic = None
+            if self._owns_keyboard:
+                close_keyboard = getattr(self.kb_interface, "close", None)
+                if close_keyboard is not None:
+                    close_keyboard()
+            self._release_dataset_lock()
+            self._closed = True
 
 
 def run_control_loop(
@@ -437,6 +637,9 @@ def run_control_loop(
     save_interface: Optional[SaveInterface] = None,
     print_timing: bool = True,
     use_colors: bool = False,
+    keyboard_interface: Optional[Any] = None,
+    arm_safety_controller: Optional[Any] = None,
+    arm_toggle_source: Optional[Callable[[], bool]] = None,
 ) -> None:
     """Run the main control loop.
 
@@ -446,6 +649,9 @@ def run_control_loop(
         save_interface: Optional save interface for data collection
         print_timing: Whether to print timing information
         use_colors: Whether to use colored terminal output
+        keyboard_interface: Shared keyboard interface for global control events
+        arm_safety_controller: Optional arm pause/home state machine
+        arm_toggle_source: Callable that consumes a GELLO gripper press event
     """
     # Check if we can use colors
     colors_available = False
@@ -465,24 +671,65 @@ def run_control_loop(
     start_time = time.time()
     obs = env.get_obs()
 
-    while True:
-        if print_timing:
-            num = time.time() - start_time
-            message = f"\rTime passed: {round(num, 2)}          "
+    try:
+        while True:
+            if print_timing:
+                num = time.time() - start_time
+                message = f"\rTime passed: {round(num, 2)}          "
 
-            if colors_available:
-                print(
-                    colored(message, color="white", attrs=["bold"]), end="", flush=True
+                if colors_available:
+                    print(
+                        colored(message, color="white", attrs=["bold"]),
+                        end="",
+                        flush=True,
+                    )
+                else:
+                    print(message, end="", flush=True)
+
+            keyboard_state = (
+                keyboard_interface.update()
+                if keyboard_interface is not None
+                else None
+            )
+            action = agent.act(obs)
+
+            toggle_pause_requested = (
+                bool(arm_toggle_source())
+                if arm_toggle_source is not None
+                else False
+            )
+            reset_requested = False
+            if keyboard_interface is not None:
+                consume_reset = getattr(
+                    keyboard_interface, "consume_reset_arm_request", None
                 )
-            else:
-                print(message, end="", flush=True)
+                if consume_reset is not None:
+                    reset_requested = bool(consume_reset())
 
-        action = agent.act(obs)
+            if arm_safety_controller is not None:
+                action = arm_safety_controller.filter_action(
+                    obs,
+                    action,
+                    toggle_pause_requested=toggle_pause_requested,
+                    reset_requested=reset_requested,
+                )
 
-        # Handle save interface
-        if save_interface is not None:
-            result = save_interface.update(obs, action)
-            if result == "quit":
+            # Record the action actually sent to the follower, including pause
+            # and homing targets, rather than the raw leader request.
+            if save_interface is not None:
+                result = save_interface.update(
+                    obs,
+                    action,
+                    keyboard_state=keyboard_state,
+                )
+                if result == "quit":
+                    break
+            elif keyboard_state == "quit":
                 break
 
-        obs = env.step(action)
+            obs = env.step(action)
+    finally:
+        if save_interface is not None:
+            close_save_interface = getattr(save_interface, "close", None)
+            if close_save_interface is not None:
+                close_save_interface()

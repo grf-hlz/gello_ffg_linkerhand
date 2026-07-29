@@ -17,6 +17,7 @@ class DynamixelRobot(Robot):
         port: str = "/dev/ttyUSB0",
         baudrate: int = 57600,
         gripper_config: Optional[Tuple[int, float, float]] = None,
+        gripper_read_optional: bool = False,
         start_joints: Optional[np.ndarray] = None,
     ):
         from gello.dynamixel.driver import (
@@ -27,6 +28,8 @@ class DynamixelRobot(Robot):
 
         print(f"attempting to connect to port: {port}")
         self.gripper_open_close: Optional[Tuple[float, float]]
+        self._last_gripper_position = 0.0
+        self._gripper_sample_initialized = gripper_config is None
         if gripper_config is not None:
             assert joint_offsets is not None
             assert joint_signs is not None
@@ -75,6 +78,13 @@ class DynamixelRobot(Robot):
                 port=port,
                 baudrate=baudrate,
                 use_fake_fallback=False,
+                optional_ids=(
+                    (gripper_config[0],)
+                    if gripper_config is not None and gripper_read_optional
+                    else ()
+                ),
+                read_velocity=not gripper_read_optional,
+                read_rate_hz=30.0 if gripper_read_optional else None,
             )
             self._driver.set_torque_mode(False)
         else:
@@ -87,10 +97,18 @@ class DynamixelRobot(Robot):
             # loop through all joints and add +- 2pi to the joint offsets to get the closest to start joints
             new_joint_offsets = []
             current_joints = self.get_joint_state()
-            assert current_joints.shape == start_joints.shape
+            start_joints = np.asarray(start_joints)
             if gripper_config is not None:
                 current_joints = current_joints[:-1]
-                start_joints = start_joints[:-1]
+                # Callers that use the gripper as a button legitimately pass
+                # only the six arm start joints. Retain compatibility with a
+                # legacy seven-dimensional start vector as well.
+                if start_joints.shape == (current_joints.size + 1,):
+                    start_joints = start_joints[:-1]
+            assert current_joints.shape == start_joints.shape, (
+                f"current_joints: {current_joints.shape}, "
+                f"start_joints: {start_joints.shape}"
+            )
             for idx, (c_joint, s_joint, joint_offset) in enumerate(
                 zip(current_joints, start_joints, self._joint_offsets)
             ):
@@ -108,17 +126,27 @@ class DynamixelRobot(Robot):
     def num_dofs(self) -> int:
         return len(self._joint_ids)
 
+    @property
+    def gripper_sample_initialized(self) -> bool:
+        return self._gripper_sample_initialized
+
     def get_joint_state(self) -> np.ndarray:
         pos = (self._driver.get_joints() - self._joint_offsets) * self._joint_signs
         assert len(pos) == self.num_dofs()
 
         if self.gripper_open_close is not None:
             # map pos to [0, 1]
-            g_pos = (pos[-1] - self.gripper_open_close[0]) / (
-                self.gripper_open_close[1] - self.gripper_open_close[0]
-            )
-            g_pos = min(max(0, g_pos), 1)
-            pos[-1] = g_pos
+            if np.isfinite(pos[-1]):
+                self._gripper_sample_initialized = True
+                g_pos = (pos[-1] - self.gripper_open_close[0]) / (
+                    self.gripper_open_close[1] - self.gripper_open_close[0]
+                )
+                self._last_gripper_position = float(
+                    np.clip(g_pos, 0.0, 1.0)
+                )
+            # Optional gripper reads may temporarily time out. Keep the last
+            # known button position while preserving fresh arm joint samples.
+            pos[-1] = self._last_gripper_position
 
         if self._last_pos is None:
             self._last_pos = pos

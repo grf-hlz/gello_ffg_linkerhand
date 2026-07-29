@@ -1,6 +1,6 @@
 # UR5-CB3 + Linker Hand O6 + FFG（ROS 2 双工作区）融合集成说明
 
-> 更新时间：2026-07-22  
+> 更新时间：2026-07-29
 > 适用目录：`gello_linkerhand/`、`ros2_hand_ws/`、`ros2_ffg_ws/`  
 > 运行平台：Ubuntu + ROS 2 Jazzy + Conda `gello_ffg_linkerhand`
 
@@ -11,6 +11,12 @@
 现场历史 ROS 日志和 O6 CAN 实现均确认当前手每指矩阵为 `10×4`。代码保存五指原始矩阵，最终 shape 为 `(5,10,4)`，共 200 个 0～255 原始值；指序固定为拇、食、中、无名、小。`/cb_right_hand_matrix_touch_mass` 只包含每指合值，会丢失空间分布，因此不作为数据集触觉来源。
 
 > **2026-07-20 实机状态：** `/cb_right_hand_force` 没有 publisher；`/cb_right_hand_matrix_touch` 有 O6 驱动 publisher，矩阵合值 topic 实测约 58 Hz。融合协议已由 v2 升级为 v3 并接通完整矩阵。启动时必须同时重启 Terminal 1、5、6，旧 bridge/Wrapper 不能与新协议混跑；默认数据集改为 `local/ur5_linkerhand_matrix_touch_dataset`。
+
+> **2026-07-27 采集安全更新：** GELLO 夹爪改作 UR5 暂停/恢复按钮，`Space` 在遥操循环任意状态下都会让 UR5 回到 `[0, -1.57, 1.57, -1.57, -1.57, 0] rad` 并保持暂停。
+
+> **2026-07-28 跟随与原目录恢复修复：** GELLO 1～6 号关节改为 30 Hz 位置专用读取，第 7 号夹爪改为 10 Hz 独立容错读取；夹爪首帧真实数据到达前不会产生按钮事件，避免恢复通信时误暂停 UR5。明确为 `0 Episode / 0 Frame` 的中断数据集会在同一目录原地恢复，不再生成 `.incomplete-*` 目录。软件限频不能修复 USB `error -71` 物理掉线，实机复测前仍必须稳定 FTDI 线缆、Hub 供电和接地。
+
+> **2026-07-29 LeRobot v3 批次保存修正：** `Q` 只结束并保存当前 Episode，保持当前批次 writer 打开；同一次程序运行内的后续 Episode 会按 v3 规则合并进当前 Parquet/MP4，直到文件达到容量阈值。`Esc` 或正常 `Ctrl+C` 才统一 `finalize()` 整批数据。以后用同一 `repo_id` 启动时，程序会在原数据集目录、原 metadata 和下一个 Episode 序号上继续追加；新批次会在该目录内使用下一个物理数据/视频文件，既不新建数据集目录，也不覆盖旧批次。UR5 安全回位和衔接的默认限幅也由每周期 `0.01 rad` 提高到 `0.015 rad`。
 
 ---
 
@@ -53,6 +59,8 @@
 4. **不同设备频率解耦**：UR 控制循环默认 100 Hz；FFG/O6 约 30 Hz；LeRobot 录制严格按 30 fps 的时间栅格取样。
 5. **记录实际状态**：`observation.state[6:12]` 来自 O6 实际状态 topic；`action[6:12]` 才是手套给出的目标值。
 6. **触觉不允许静默失效**：启用触觉采集时，开始录制前必须收到新鲜、shape 正确的矩阵；录制中矩阵中断会丢弃当前未完成 Episode。
+7. **批内合并、批末固化**：按 `Q` 将当前 Episode 加入仍然打开的采集批次，后续 Episode 复用当前 Parquet/MP4；按 `Esc` 或正常 `Ctrl+C` 时才统一 `finalize()`。看到“当前采集批次已 finalize”后，才能确认整批可被下次启动重新加载。
+8. **UR5 运动与录制状态解耦**：`Q` 只结束当前 Episode，不自动改变 UR5 运动状态；GELLO 夹爪负责暂停/安全回位后恢复，`Space` 是全局回位并保持暂停命令。
 
 ### 0.4 控制流与数据流
 
@@ -60,10 +68,13 @@
 ROS 2 Jazzy
   FFG → /cb_right_hand_control_cmd → ros2_hand_bridge.py → ZMQ :6010
                                                                ↓
-Conda            GELLO ─┐                         FFGGloveAgent(:6010)
-                        ├→ CombinedArmHandAgent ←──────────────┘
-                        │  action = [UR 目标6 | O6 目标6]
-                        ↓
+Conda       GELLO 六关节 ─┐                       FFGGloveAgent(:6010)
+                          ├→ CombinedArmHandAgent ←────────────┘
+                          │  raw action = [UR 目标6 | O6 目标6]
+      GELLO 夹爪 ─────────┤
+      Space ──────────────┴→ ArmSafetyController
+                              │ 只过滤 UR 前六维；O6 继续使用手套目标
+                              ↓
                  RobotEnv / follower ZMQ :6001
                         ↓
                  URWithHandRobot
@@ -121,6 +132,7 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 | 相机 5000/5001 报 `Address already in use` | 上一次启动遗留的相机子进程仍绑定端口 | 清理遗留进程后恢复；相机 launcher 现会监视子进程并在 `Ctrl+C` 时终止、回收全部子进程 |
 | 相机终端反复打印 `Timeout in Camera Server`，主控停在初始观测 | 旧日志既可能只是“暂无客户端请求”，也可能掩盖 RealSense 已枚举但不出帧；本次两台相机直接 `wait_for_frames()` 均超时 | 对两台 RealSense 执行硬件复位后直接取帧恢复；代码增加启动预热、6 秒客户端超时、端点化错误和显式关闭。服务空闲不再刷超时日志 |
 | `gello_get_offset.py` 出现 `-3001` | `-3001` 是 Dynamixel `COMM_RX_TIMEOUT`；第一次现场原因是 GELLO 主机械臂未上电 | GELLO 上电后可初始化；驱动现要求收到首帧真实关节状态后才报告成功，不再静默退回假驱动 |
+| 启用 GELLO 夹爪安全按钮后出现 `-3001/-3002`，UR5 不跟随 | 原先 1～6 号每轮读取位置和速度且请求间隔仅 1 ms，第 7 号又共享总线；同时夹爪首帧超时后的默认值可能在恢复时被误判为一次按压 | 1～6 号改为 30 Hz 位置专用读取，第 7 号改为 10 Hz 独立容错读取；第一帧真实夹爪数据只初始化按钮状态，不触发暂停 |
 | 遥操进入 `Start` 数秒后 UR 突然不再跟随，后台报 `SerialException` | 不是 UR5/RTDE 断连；内核日志记录 FTDI `urb status: -71`、USB disconnect/reconnect，GELLO 串口从 `ttyUSB1` 重枚举为 `ttyUSB2` | 使用稳定的 `/dev/serial/by-id/...`；优先处理 USB 线缆、供电 Hub、接地和电磁干扰。驱动连续 5 次读失败或串口异常会把错误抛回主循环并安全停止 |
 | 旧 bridge 持续警告缺少 `O6 get_force publisher` | 当前 O6 是矩阵触觉型号，驱动只发布矩阵 topic | 已将 bridge 改订阅 `/cb_right_hand_matrix_touch`；新版应检查 `O6 matrix_touch publisher`，并把 `(5,10,4)` 数据转发到采集链路 |
 | 打印 `ROS 2 输入就绪` 后看起来“卡住” | 该行只表示 FFG 与 O6 状态就绪，之后还要读取两路相机、校验 12 维链路并做 UR/GELLO 起始对齐 | 主控现逐阶段打印进度；若停在某一行，可直接定位是相机、follower、GELLO 还是起始对齐问题 |
@@ -188,43 +200,53 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 #### 8. `gello/agents/gello_agent.py`
 
-- **What**：允许 `gripper_config=None`，并增加关闭入口。
-- **Why**：当前 GELLO 只输出机械臂六关节，不再生成旧夹爪第七维。
-- **How**：保留原夹爪配置兼容性，把配置类型和无夹爪分支补完整；退出时把 `close()` 继续传递给底层 Dynamixel robot/driver。
+- **What**：增加 `GelloArmButtonAgent`：底层读取 GELLO 六关节和第七维夹爪，对控制链仍只输出六关节，并把夹爪闭合沿转换为一次性安全按钮事件。
+- **Why**：UR5 follower 已拆除旧 Robotiq 夹爪，但 GELLO 的物理夹爪仍可作为无需离开主臂的暂停/恢复按钮。
+- **How**：夹爪位置继续按原标定归一化到 0～1；按下阈值为 `0.65`、释放阈值为 `0.35`，带迟滞和 `0.25 s` 去抖；第 7 号尚未返回首帧真实数据时只输出六轴，不建立按钮状态，首帧到达后无论开合都只初始化状态而不触发。按钮事件不进入 12 维 action，也不改变 O6 手套控制。
 
 #### 9. `gello/dynamixel/driver.py`、`gello/robots/dynamixel.py`
 
-- **What**：把 GELLO 串口初始化和运行期断链改为 fail-fast，并补齐资源释放。
-- **Why**：旧实现会在 torque 设置失败后仍打印 `Successfully initialized`，读取线程异常后主循环还可能继续使用最后一帧，从而让“GELLO 已断开”表现成“UR5 突然不动”。
+- **What**：把 GELLO 串口初始化和 1～6 号关节运行期断链改为 fail-fast，并将第 7 号夹爪改成独立容错输入。
+- **Why**：旧实现会在 torque 设置失败后仍打印 `Successfully initialized`；新增夹爪按钮后若 1～7 号继续共用一次 `GroupSyncRead`，第 7 号偶发超时又会连带作废六轴样本，从而让 UR5 看起来完全不跟随。
 - **How**：
   - 真实遥操显式使用 `use_fake_fallback=False`，硬件失败不能静默退回假机器人；
   - 初始化时 torque-disable 必须成功，并在 2 秒内收到首帧真实关节状态才算成功；
-  - 连续 5 次 Dynamixel 读取失败，或 pyserial 抛出断链异常时，读取线程保存错误并停止；
+  - 正式遥操的 1～6 号关节只读取 `Present Position`，固定上限 30 Hz，不再额外读取未使用的 velocity，也不再以 1 ms 间隔反复压满 57600 波特率总线；
+  - 第 7 号夹爪正常时每 `0.1 s` 单独读取；`-3001/-3002` 时保留上次按钮状态、退避到每 `0.5 s` 重试并限频告警，避免坏夹爪反复占用总线；
+  - 六轴 warning 现在明确打印 `Dynamixel required IDs (1, 2, 3, 4, 5, 6)`；连续 5 次六轴读取失败或 pyserial 断链仍会保存错误并安全停止；
   - `get_joints()` / `get_positions_and_velocities()` 把后台错误抛回主控制线程，使遥操进入统一的安全停止与清理流程；
   - 当前初始化路径只检查设备是否存在、当前用户是否有读写权限以及端口是否被占用，不再自动杀进程或执行 `sudo chmod`；
+  - 运行时启用 GELLO 夹爪按钮时，`start_joints` 仍可只传 UR 六维；第七维只用于按钮，不参与 UR 起始角度解包；
   - `close()` 会停止读取线程并关闭串口。
 
 ### A.3 LeRobot 数据采集
 
-#### 10. `gello/utils/control_utils.py`
+#### 10. `gello/utils/control_utils.py`、`gello/utils/arm_safety.py`
 
-- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；默认数据集改为 `local/ur5_linkerhand_matrix_touch_dataset`。
-- **Why**：旧夹爪数据是 7 维，旧触觉数据分别有 6 维摘要和 20 维 `get_force`，都不能与本版矩阵触觉混写。
+- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；修复中断后的同名 `repo_id` 追加；增加 UR5 暂停、回安全姿态和平滑恢复的状态机。
+- **Why**：旧夹爪/旧触觉 schema 不能混写；同时 LeRobot v3 的 writer 需要在整批采集结束时显式 `finalize()`，否则 Parquet 可能缺少 footer，但每条 Episode 都提前 `finalize()` 又会破坏批内文件合并。机械臂暂停与恢复也不能直接在高频循环中瞬间切换目标。
 - **How**：
   - `TOUCH_NAMES=[finger,row,column]` 声明三个轴，五指语义顺序固定为拇、食、中、无名、小；
   - 每帧保持三维 shape，验证有限值和 O6/触觉的 0～255 范围；
   - 100 Hz 控制循环按理想时间栅格降采样为 30 fps；
   - 追加已有数据集前核对 fps、dtype、shape 和 names；
-  - 启用触觉时，矩阵未就绪则拒绝开始，录制中断则清空当前 Episode buffer。
+  - 同一 `repo_id` 使用进程级文件锁，第二个采集进程会明确拒绝启动，避免并发写坏数据；
+  - 按 `Q` 只执行 `save_episode()` 并回到待机，保持当前 writer 打开；同一程序批次内的 Episode 按 LeRobot v3 容量阈值自动合并到当前 Parquet 和两路 MP4；
+  - 按 `Esc` 或正常 `Ctrl+C` 时统一关闭 writer 并 `finalize()`；以后以同一 `repo_id` 重启时仍打开原数据集目录，从下一个 Episode 继续，新批次使用目录内的下一个物理文件而不覆盖旧批次；
+  - 若退出时 Episode 尚未完成，删除其临时图片并清空 buffer；如果上次只留下明确的 `total_episodes=0` 且 `total_frames=0` 半成品，则只清理该零帧目录并在相同路径原地恢复，不改名、不创建 `.incomplete-*`；
+  - `ArmSafetyController` 使用 `FOLLOWING / PAUSED / RESETTING / SYNCING` 状态；回位和恢复衔接阶段默认每周期每关节最多变化 `0.015 rad`，避免恢复跟随时从 home 瞬跳到 GELLO 当前姿态；
+  - 录制保存的是安全状态机过滤后、实际发给 follower 的 action；启用触觉时，矩阵未就绪则拒绝开始，录制中断则清空当前 Episode buffer。
 
 #### 11. `experiments/run_teleop_linkerhand.py`
 
-- **What**：融合遥操和采集主入口；增加 FFG、O6 状态及 `matrix_touch` 启动检查、分阶段启动日志、起始对齐保护和统一关闭流程。
-- **Why**：任何一路仍是默认值时开始采集，都会产生看似合法但实际错误的数据；相机或 GELLO 断链也必须明确停止，不能表现为无提示卡住或继续发送陈旧目标。
+- **What**：融合遥操和采集主入口；增加 FFG、O6 状态及 `matrix_touch` 启动检查、分阶段启动日志、起始对齐保护、GELLO 夹爪安全按钮、全局空格回位和统一关闭流程。
+- **Why**：任何一路仍是默认值时开始采集，都会产生看似合法但实际错误的数据；结束 Episode 后调整桌面时，UR5 也必须能与 GELLO 解耦并保持，而恢复时不能突然追赶主臂。
 - **How**：
   - 纯遥操只要求 FFG + O6 状态；启用保存且未指定 `--no-touch` 时，再要求 `hand_touch_ready`；
   - 依次打印“ROS 2 输入就绪”“读取两路相机与 follower 初始观测”“校验 12 维控制链路”“机械臂移动到 GELLO 起始位姿”，便于定位卡在哪一层；
   - 机械臂起始检查只作用于前六维，最大允许偏差为 `0.5 rad`；插值步数使用 `ceil(max_error / 0.01)`，每步不超过 `0.01 rad`，并排除重复发送起点；
+  - GELLO 夹爪首按时锁住 UR5 当前六关节；再次按下时先限速回到 `[0, -1.57, 1.57, -1.57, -1.57, 0]`，到位后再限速衔接 GELLO 当前目标并恢复直接跟随；
+  - `Space` 优先级最高：无论正在跟随、暂停、回位、衔接还是录制，都会改为回上述安全姿态并在到位后保持暂停；自动运动过程中再次按 GELLO 夹爪会立即取消自动过程并原地暂停；
   - 异常时打印 `[run_teleop] ❌ 遥操已安全停止` 并向上抛出，`finally` 关闭 leader、follower 的 ZMQ 客户端和全部相机客户端；Terminal 5 的 follower 服务仍按停止顺序单独退出。
 
 #### 12. `experiments/launch_nodes.py`
@@ -247,11 +269,11 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 - **Why**：无硬件也要验证协议 v3、三维恢复、readiness 和跨 ROS/Conda 边界的数据顺序。
 - **How**：Conda 测试直接验证 ZMQ 双向通信；系统 Python 测试创建临时 ROS 节点发布五指 JSON，并确认 Wrapper 收到的 shape 和 200 个值完全一致。
 
-#### 15. `tests/test_lerobot_schema.py`
+#### 15. `tests/test_lerobot_schema.py`、`tests/test_lerobot_append.py`、`tests/test_arm_safety.py`
 
-- **What**：使用已安装的 `lerobot` 创建临时 v3 数据集并检查 metadata。
-- **Why**：schema 兼容性不能只靠静态字典推测。
-- **How**：确认 12/12/`(5,10,4)`、轴 names、两路 480×640×3 视频和 30 fps，并实际向临时 LeRobot v3 Episode buffer 写入一帧矩阵张量。
+- **What**：使用已安装的 `lerobot` 创建临时 v3 数据集，验证 schema、同批 Episode 文件合并、关闭后以同一 `repo_id` 在原目录续采、0 Episode 中断恢复，以及纯 NumPy 的 UR5 安全状态机。
+- **Why**：schema 与中断恢复不能只靠静态字典推测；暂停、回位、恢复过程也必须证明单周期关节变化受限且不会修改 O6 action。
+- **How**：确认 12/12/`(5,10,4)`、轴 names、两路 480×640×3 视频和 30 fps；实际编码同批两个 Episode，确认它们共用一个数据文件和每相机一个合并视频，再关闭批次、以同一 `repo_id` 重启并在原目录追加第三个 Episode；验证零帧半成品在同一路径恢复且不产生 `.incomplete-*`、同名并发 writer 被拒绝；覆盖六轴位置专用读取、夹爪掉包隔离、夹爪首帧恢复不误触发、迟滞/去抖、首按暂停、再按回位后平滑恢复、空格回位后保持暂停和六维 `start_joints` 兼容。
 
 #### 16. `gello/cameras/realsense_camera.py`、`gello/zmq_core/camera_node.py`、`experiments/launch_camera_nodes.py`
 
@@ -667,7 +689,7 @@ python scripts/gello_get_offset.py \
   --no-gripper
 ```
 
-这里必须加 `--no-gripper`：当前遥操代码只读取 GELLO 的 1～6 号关节，旧夹爪第 7 维已经废弃。脚本只打印计算结果，不会自动修改 `gello/agents/gello_agent.py`。
+这里仍必须加 `--no-gripper`，因为该脚本只校准 GELLO 的 1～6 号机械臂关节。正式遥操以 30 Hz 读取六轴位置，并每 100 ms 独立读取第 7 号夹爪作为 UR5 安全按钮；第 7 号掉包不会使六轴样本失效，也不会进入机械臂 offset、12 维 action 或数据集。脚本只打印计算结果，不会自动修改 `gello/agents/gello_agent.py`。
 
 当前 `gello_agent.py` 中这个端口对应 `Left UR`，预期配置为：
 
@@ -705,6 +727,8 @@ joint_signs = (1, 1, -1, 1, 1, 1)
 
 建议启动前把 **UR5 和 GELLO 都人工摆到** `[0, -1.57, 1.57, -1.57, -1.57, 0]` 附近，并在主控命令中显式传 `--start-joints`。这个参数用于 GELLO 的 `2π` 角度解包，使其读数落在已知姿态附近；它本身仍不会直接命令 UR5 运动。
 
+以上只描述“程序启动时”的起始对齐。进入遥操循环后，GELLO 夹爪第二次按下或 `Space` 会显式命令 UR5 回到该固定姿态；默认回位/衔接限幅为每控制周期每关节 `0.015 rad`，在默认 100 Hz 下理论目标变化上限约 `1.5 rad/s`。可用 `--arm-reset-max-step-rad` 按现场安全条件调整；增大更快，减小更慢。
+
 第一次必须先做不采集联调：
 
 ```bash
@@ -724,6 +748,7 @@ python experiments/run_teleop_linkerhand.py \
 [run_teleop] 机械臂移动到 GELLO 起始位姿 ...
 [run_teleop] UR 当前关节:    [...]
 [run_teleop] GELLO 目标关节: [...]
+[run_teleop] 安全控制已启用：
 Start 🚀🚀🚀
 ```
 
@@ -743,11 +768,31 @@ python experiments/run_teleop_linkerhand.py \
 
 启动检查会同时等待：FFG 命令、O6 实际状态、O6 `matrix_touch` 触觉。只有收到五个 `10×4`、数值合法且新鲜的矩阵后才会开始；录制中断则丢弃当前未完成 Episode。若本次任务明确不记录触觉，才按附录 B 同时给 Terminal 5/6 传 `--no-touch` 并使用独立数据集名。
 
-键盘操作：
+采集与安全操作：
 
 - `S`：开始一个 Episode；
-- `Q`：保存当前 Episode 并回到待机；
-- `Esc`：若正在录制则先保存，再退出程序。
+- `Q`：保存当前 Episode、将其加入当前采集批次并回到待机；writer 仍保持打开，后续 Episode 会继续合并到当前批次文件；
+- `Esc`：若正在录制则先保存当前 Episode，然后统一 `finalize()` 整批数据并退出程序；
+- 正常 `Ctrl+C`：结束整批采集并执行同样的 `finalize()`；若正录到一半，当前未完成 Episode 会被丢弃，之前按 `Q` 完成的 Episode 会正常固化。
+- GELLO 夹爪第一次完整按下：UR5 六关节立即保持当前位置，GELLO 主臂之后的移动不再带动 UR5；
+- 松开夹爪后再次按下：UR5 默认以每周期每关节最多 `0.015 rad` 回到 `[0, -1.57, 1.57, -1.57, -1.57, 0]`，再以同样的限幅平滑衔接 GELLO 当前姿态，最后恢复正常跟随；
+- `Space`：在跟随、暂停、回位、恢复衔接、录制或待机状态下都优先执行安全回位，并在到位后保持暂停；要继续跟随，再按一次 GELLO 夹爪。
+
+`Q` 只管数据，不会自动暂停 UR5。需要调整桌面时，正确顺序是：按 `Q` → 等“Episode 已加入当前采集批次” → 按一次 GELLO 夹爪并确认终端显示“已暂停” → 再进入工作区。恢复前建议先把 GELLO 主臂也摆到安全姿态附近，再按第二次夹爪；即使两者相差较大，代码也会限速衔接，但机械臂仍会真实运动。软件暂停/回位不能替代 UR 示教器急停和现场安全边界。
+
+`S/Q/Esc/Space` 由 Pygame 控制窗口接收，使用前要确认该窗口具有键盘焦点；GELLO 夹爪按钮不依赖窗口焦点。不能把 `Space` 当作硬件急停。
+
+Pygame 2.6.1 导入时产生的 `pkg_resources is deprecated` 是第三方弃用提示，与 UR5/GELLO 通信无关；键盘模块已只针对这一条 warning 做局部屏蔽，不会隐藏实际控制异常。
+
+#### 中断后的同名数据集追加
+
+- 已有至少一个完整 Episode：启动时本地加载并校验 fps、dtype、shape 和 names，然后从下一个 Episode 继续写；
+- 同一 `repo_id` 同时只允许一个采集进程持有写锁；若提示“正被另一个采集进程使用”，先关闭重复启动的主控，不要绕过锁；
+- 每次 `Q`：只执行 `save_episode()` 并保持 writer 打开；同一次程序运行中的多个 Episode 会继续写入当前 Parquet，并按 LeRobot v3 规则将同一相机的视频合并，达到容量阈值后才自动切换文件；
+- `Esc` 或正常 `Ctrl+C`：统一 `finalize()` 当前批次。正在录制时按 `Ctrl+C` 会丢弃当前未完成 Episode 的 buffer 和临时图片，但此前已按 `Q` 完成的 Episode 会随批次一起固化；
+- 下一次以同一 `repo_id` 启动：继续使用原数据集文件夹和 metadata，从下一个 Episode 序号追加。LeRobot v3 会为这个新批次使用目录内的下一个物理 Parquet/MP4，这是防止覆盖旧批次，并不是创建新数据集；
+- 第一次启动尚未保存任何 Episode 就中断：下次仅在 metadata 同时明确为 `total_episodes=0`、`total_frames=0` 时，清理未完成缓存并在原 `repo_id` 的同一路径恢复；不会改名，也不会创建 `<dataset>.incomplete-*`；
+- 按 `Q` 后当前批次仍未 `finalize()`；不要在“编码视频中”或待机阶段强制断电、关终端或 `kill -9`。结束本批时应使用 `Esc` 或正常 `Ctrl+C`，并等终端出现“当前采集批次已 finalize”。
 
 ### C.2 推荐启动顺序
 
@@ -1034,6 +1079,8 @@ ROS 2 输入就绪
 
 `-3001` 是 Dynamixel SDK 的 `COMM_RX_TIMEOUT`：串口本身可能打开成功，但在规定时间内没有收到舵机应答。若 ID 1～6 全部超时，优先检查共同链路：GELLO 主机械臂是否上电、总线电源、FTDI/TTL 线、波特率和端口，而不是同时假设六个舵机都坏了。
 
+若新版日志明确写着 `[DynamixelDriver] 可选输入舵机 ID 7 读取失败`，说明异常仅来自夹爪按钮通道：程序会保留上次按钮状态，1～6 号关节及 UR5 跟随继续运行；修好 ID 7 的接线/供电后会自动提示通信恢复。若出现 `warning, Dynamixel required IDs (1, 2, 3, 4, 5, 6) comm failed (n/5)`，则失败来自六轴强制组；连续 5 次后会按设计安全停止，需要检查共同总线。
+
 本轮第一次 `gello_get_offset.py` 报错的已确认原因就是 **GELLO 主机械臂没有开机**。上电后再运行即可。旧驱动会在 torque 设置失败后仍打印 `Successfully initialized`，因此“成功”与后续 warning 同时出现并不可信；当前驱动必须成功设置 torque 状态并在 2 秒内读到首帧真实关节值，才会报告初始化成功。
 
 还应确认权限和占用：
@@ -1054,7 +1101,7 @@ USB disconnect
 FTDI USB Serial Device converter now attached ...
 ```
 
-同日内核日志在约 15:24:50、15:31:15 和 15:33:08 多次出现断开/重连，说明它不是一次孤立的软件超时。其中 `-71` 是 USB protocol error，随后发生 disconnect/reconnect；设备节点由 `ttyUSB1` 变为 `ttyUSB2`。`by-id` 路径仍能指向新节点，但原来的串口文件描述符已经失效，运行中的进程无法自动续接，所以必须安全停止后重新启动遥操。
+同日内核日志还在 `17:32:17` 明确记录序列号 `FTBTJFYI` 的 FTDI 从 `ttyUSB1` 断开，重新寻址时出现 `device not accepting address ..., error -71`；`17:53:04～17:53:55` 又出现 CH341、PCAN、FTDI 和其他 USB 设备成批断开，随后 `/dev/serial/by-id/` 与 `/dev/ttyUSB*` 均消失。这不是单个 Python warning，而是 USB 链路或共享 Hub/供电层面的故障。`by-id` 路径重建后能指向新节点，但原串口文件描述符已经失效，运行中的进程不能安全续接，所以必须先稳定硬件，再重新启动遥操。
 
 复现时立即保留证据：
 
@@ -1178,6 +1225,14 @@ groups "$USER" | grep dialout
 
 这是预期保护。换一个新的 `--repo-id`，不要手工修改 metadata。旧 6 维摘要、旧 20/24 维 `get_force` 和无触觉数据集，都不能追加当前 `(5,10,4)` 矩阵触觉帧。
 
+### 中断后同一 `repo_id` 仍无法加载
+
+先看它属于哪一类：
+
+- 终端提示 `0 Episode / 0 Frame`：新版会清理未完成缓存并在原目录、原 ID 原地恢复，不会再创建 `.incomplete-*`，不需要手工删除原目录；
+- 已有完整 Episode，且上批由新版通过 `Esc` 或正常 `Ctrl+C` 结束并打印“当前采集批次已 finalize”：应能直接在原目录追加；
+- 旧版本留下的 Parquet footer 损坏，或在新版按 `Q` 后尚未结束批次时被断电/`kill -9`：不要直接删除原目录。先完整备份数据集，再单独检查 `meta/info.json`、`meta/episodes`、`data` Parquet 和两路 MP4 的一致性；这类已落盘损坏不能靠猜测自动修复。
+
 ### GELLO 自动选错串口
 
 GELLO 和 FFG 都可能出现在串口列表中。正式运行必须使用稳定的 `/dev/serial/by-id/...` 并显式传 `--gello-port`，不要依赖扫描到的第一个设备。
@@ -1195,7 +1250,15 @@ python -m unittest discover -s tests -v
 python -m compileall -q gello experiments ros2_bridge
 ```
 
-2026-07-20 当前结果：Conda 下 `unittest discover` 共 15 项，14 项通过、1 项因 Conda 无 `rclpy` 按设计跳过。测试覆盖 GELLO 断链、协议 v3、五指矩阵的指/行/列顺序、缺键/错 shape/非法数值拒绝、ZMQ Wrapper 三维恢复以及 LeRobot `(5,10,4)` schema 真实写帧。Python 编译检查也已通过。
+2026-07-29 当前结果：Conda 下 `unittest discover` 共 27 项，26 项通过、1 项因 Conda 无 `rclpy` 按设计跳过；`compileall` 通过。测试覆盖 GELLO 六轴位置专用读取、强制六轴断链、可选夹爪掉包隔离、夹爪首帧恢复不误暂停、协议 v3、五指矩阵顺序与校验、ZMQ Wrapper、LeRobot `(5,10,4)` schema、同批两条 Episode 合并、关闭后同目录追加第三条 Episode、0 Episode 原目录恢复、同 ID 并发写入拒绝，以及 UR5 暂停/回位/平滑恢复状态机和默认限幅。
+
+若只回归本轮新增功能：
+
+```bash
+python -m unittest discover -s tests -p 'test_dynamixel_disconnect.py' -v
+python -m unittest discover -s tests -p 'test_arm_safety.py' -v
+python -m unittest discover -s tests -p 'test_lerobot_append.py' -v
+```
 
 ROS 2 系统 Python 下另有一项端到端桥接测试：它从 `std_msgs/msg/String` 发布完整矩阵 JSON，经 `ROS2HandBridge` 和 ZMQ 到 `LinkerHandRobot`，校验最终数值和 shape 与原始矩阵完全一致：
 
@@ -1225,7 +1288,7 @@ python -m unittest discover -s tests -p 'test_dynamixel_disconnect.py' -v
 - 起始对齐保护的模拟检查验证：`0.6 rad` 会拒绝，`0.025 rad` 会拆成 3 步；
 - GELLO 的 pyserial 异常与连续 5 次 `-3001` 都能传递到主控制线程。
 
-代码与离线桥接层已完成，仍需完成的实机验收有两项：第一，更换/重布 GELLO USB 线与供电后做持续遥操，确认内核不再出现 `-71` 断链；第二，重启 Terminal 1/5/6 后，用真实 O6 验证五指矩阵持续更新，并向新的 `local/ur5_linkerhand_matrix_touch_dataset` 完成一个 30 fps Episode 的写入和回读。这两项涉及真实硬件运动，本次没有为了测试代码而自动驱动 UR5/O6。
+代码与离线桥接层已完成，仍需完成的实机验收有三项：第一，更换/重布 GELLO USB 线与供电后做持续遥操，确认内核不再出现 `-71` 断链；第二，用真实 O6 验证五指矩阵持续更新，并向 `local/ur5_linkerhand_matrix_touch_dataset` 连续追加两条 30 fps Episode 后重启回读；第三，在清空工作区并准备急停的条件下，实测 GELLO 夹爪首按暂停、再按回位/恢复及 `Space` 回位保持，确认实际 UR 速度、方向和 home 姿态符合现场要求。这些步骤涉及真实硬件运动，本次没有为了离线测试而自动驱动 UR5/O6。
 
 ROS 2 工作区可重新编译确认：
 

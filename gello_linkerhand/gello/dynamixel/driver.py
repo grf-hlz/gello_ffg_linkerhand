@@ -35,6 +35,9 @@ CURRENT_CONTROL_MODE = 0
 POSITION_CONTROL_MODE = 3
 MAX_CONSECUTIVE_READ_FAILURES = 5
 INITIAL_STATE_TIMEOUT_SECONDS = 2.0
+OPTIONAL_READ_PERIOD_SECONDS = 0.1
+OPTIONAL_FAILURE_RETRY_SECONDS = 0.5
+OPTIONAL_WARNING_INTERVAL_SECONDS = 2.0
 
 # Servo-specific mappings and limits
 TORQUE_TO_CURRENT_MAPPING = {
@@ -168,6 +171,9 @@ class DynamixelDriver(DynamixelDriverProtocol):
         baudrate: int = 57600,
         max_retries: int = 3,
         use_fake_fallback: bool = False,
+        optional_ids: Optional[Sequence[int]] = None,
+        read_velocity: bool = True,
+        read_rate_hz: Optional[float] = None,
     ):
         """Initialize the DynamixelDriver class.
 
@@ -179,13 +185,50 @@ class DynamixelDriver(DynamixelDriverProtocol):
             max_retries (int): Maximum number of initialization attempts.
             use_fake_fallback (bool): Whether to fall back to a fake driver. This
                 must remain disabled for real teleoperation.
+            optional_ids (Optional[Sequence[int]]): IDs whose read failures must
+                not invalidate the required joint state. Optional IDs are polled
+                separately and less frequently than the main sync-read group.
+            read_velocity (bool): Whether the required sync read also requests
+                velocity. Position-only mode reduces serial bus traffic.
+            read_rate_hz (Optional[float]): Maximum required-group poll rate.
+                None retains the legacy back-to-back behavior.
         """
-        self._ids = ids
+        if read_rate_hz is not None and read_rate_hz <= 0:
+            raise ValueError("read_rate_hz 必须大于 0")
+        self._ids = tuple(ids)
+        if len(set(self._ids)) != len(self._ids):
+            raise ValueError(f"Dynamixel IDs 不能重复: {self._ids}")
+        optional_id_set = set(optional_ids or ())
+        unknown_optional_ids = optional_id_set.difference(self._ids)
+        if unknown_optional_ids:
+            raise ValueError(
+                "optional_ids 必须包含在 ids 中，未知 ID: "
+                f"{sorted(unknown_optional_ids)}"
+            )
+        self._optional_ids = tuple(
+            dxl_id for dxl_id in self._ids if dxl_id in optional_id_set
+        )
+        self._required_ids = tuple(
+            dxl_id for dxl_id in self._ids if dxl_id not in optional_id_set
+        )
+        if not self._required_ids:
+            raise ValueError("至少需要一个非 optional 的 Dynamixel ID")
+        self._id_to_index = {
+            dxl_id: index for index, dxl_id in enumerate(self._ids)
+        }
+        self._optional_joint_angles: dict[int, int] = {}
+        self._optional_next_poll_monotonic = float("-inf")
+        self._optional_last_warning_monotonic = float("-inf")
+        self._optional_comm_unhealthy = False
         self._joint_angles = None
         self._velocities = None
         self._lock = Lock()
         self._port = port
         self._baudrate = baudrate
+        self._read_velocity = bool(read_velocity)
+        self._read_period_seconds = (
+            0.001 if read_rate_hz is None else 1.0 / float(read_rate_hz)
+        )
         self._max_retries = max_retries
         self._use_fake_fallback = use_fake_fallback
         self._is_fake = False
@@ -252,12 +295,21 @@ class DynamixelDriver(DynamixelDriverProtocol):
         # Initialize the port handler, packet handler, and group sync read/write
         self._portHandler = PortHandler(self._port)
         self._packetHandler = PacketHandler(2.0)
-        # Read both velocity and position in one transaction
+        read_address = (
+            ADDR_PRESENT_VELOCITY
+            if self._read_velocity
+            else ADDR_PRESENT_POSITION
+        )
+        read_length = (
+            LEN_PRESENT_VELOCITY + LEN_PRESENT_POSITION
+            if self._read_velocity
+            else LEN_PRESENT_POSITION
+        )
         self._groupSyncRead = GroupSyncRead(
             self._portHandler,
             self._packetHandler,
-            ADDR_PRESENT_VELOCITY,
-            LEN_PRESENT_VELOCITY + LEN_PRESENT_POSITION,
+            read_address,
+            read_length,
         )
         # Separate writers for position and current
         self._groupSyncWrite = GroupSyncWrite(
@@ -280,8 +332,10 @@ class DynamixelDriver(DynamixelDriverProtocol):
         if not self._portHandler.setBaudRate(self._baudrate):
             raise RuntimeError(f"Failed to change the baudrate, {self._baudrate}")
 
-        # Add parameters for each Dynamixel servo to the group sync read
-        for dxl_id in self._ids:
+        # Keep optional inputs (for example the GELLO gripper button) out of
+        # the required sync-read group. One flaky optional servo must never
+        # invalidate the six arm-joint samples used for follower control.
+        for dxl_id in self._required_ids:
             if not self._groupSyncRead.addParam(dxl_id):
                 raise RuntimeError(
                     f"Failed to add parameter for Dynamixel with ID {dxl_id}"
@@ -455,20 +509,96 @@ class DynamixelDriver(DynamixelDriverProtocol):
         self._reading_thread.daemon = True
         self._reading_thread.start()
 
+    def _warn_optional_read_failure(
+        self, dxl_id: int, comm_result: int, dxl_error: int
+    ) -> None:
+        now = time.monotonic()
+        if (
+            now - self._optional_last_warning_monotonic
+            >= OPTIONAL_WARNING_INTERVAL_SECONDS
+        ):
+            print(
+                "\n[DynamixelDriver] 可选输入舵机 "
+                f"ID {dxl_id} 读取失败 "
+                f"(comm={comm_result}, error={dxl_error})；"
+                "保留上次按钮状态，GELLO 1～6 轴继续读取。"
+            )
+            self._optional_last_warning_monotonic = now
+        self._optional_comm_unhealthy = True
+
+    def _poll_optional_joint_positions(self) -> None:
+        """Poll optional positions without coupling them to the arm sync read."""
+
+        if not self._optional_ids:
+            return
+        now = time.monotonic()
+        if now < self._optional_next_poll_monotonic:
+            return
+
+        all_reads_ok = True
+        updated_angles = (
+            None if self._joint_angles is None else self._joint_angles.copy()
+        )
+        for dxl_id in self._optional_ids:
+            angle, comm_result, dxl_error = self._packetHandler.read4ByteTxRx(
+                self._portHandler,
+                dxl_id,
+                ADDR_PRESENT_POSITION,
+            )
+            if comm_result != COMM_SUCCESS or dxl_error != 0:
+                all_reads_ok = False
+                self._warn_optional_read_failure(
+                    dxl_id, comm_result, dxl_error
+                )
+                continue
+            if angle > 0x7FFFFFFF:
+                angle -= 0x100000000
+            self._optional_joint_angles[dxl_id] = angle
+            if updated_angles is not None:
+                updated_angles[self._id_to_index[dxl_id]] = angle
+
+        if updated_angles is not None:
+            self._joint_angles = updated_angles
+        retry_delay = (
+            OPTIONAL_READ_PERIOD_SECONDS
+            if all_reads_ok
+            else OPTIONAL_FAILURE_RETRY_SECONDS
+        )
+        self._optional_next_poll_monotonic = (
+            time.monotonic() + retry_delay
+        )
+        if all_reads_ok and self._optional_comm_unhealthy:
+            print(
+                "\n[DynamixelDriver] 可选输入舵机通信已恢复；"
+                "GELLO 夹爪安全按钮重新可用。"
+            )
+            self._optional_comm_unhealthy = False
+
     def _read_joint_states(self):
         # Continuously read joint angles and velocities
         consecutive_failures = 0
+        next_read_monotonic = time.monotonic()
         try:
             while not self._stop_thread.is_set():
-                time.sleep(0.001)
+                wait_seconds = next_read_monotonic - time.monotonic()
+                if wait_seconds > 0 and self._stop_thread.wait(wait_seconds):
+                    break
+                cycle_started = time.monotonic()
+                next_read_monotonic = (
+                    cycle_started
+                    + getattr(self, "_read_period_seconds", 0.001)
+                )
                 with self._lock:
-                    _joint_angles = np.zeros(len(self._ids), dtype=int)
-                    _velocities = np.zeros(len(self._ids), dtype=int)
+                    _joint_angles = np.full(
+                        len(self._ids), np.nan, dtype=float
+                    )
+                    _velocities = np.zeros(len(self._ids), dtype=float)
                     dxl_comm_result = self._groupSyncRead.txRxPacket()
                     if dxl_comm_result != COMM_SUCCESS:
                         consecutive_failures += 1
                         print(
-                            "warning, Dynamixel comm failed "
+                            "warning, Dynamixel required IDs "
+                            f"{self._required_ids} comm failed "
                             f"({consecutive_failures}/"
                             f"{MAX_CONSECUTIVE_READ_FAILURES}): "
                             f"{dxl_comm_result}"
@@ -485,25 +615,28 @@ class DynamixelDriver(DynamixelDriverProtocol):
                         continue
 
                     consecutive_failures = 0
-                    for i, dxl_id in enumerate(self._ids):
-                        # velocity
-                        if self._groupSyncRead.isAvailable(
-                            dxl_id, ADDR_PRESENT_VELOCITY, LEN_PRESENT_VELOCITY
-                        ):
-                            velocity = self._groupSyncRead.getData(
+                    for dxl_id in self._required_ids:
+                        i = self._id_to_index[dxl_id]
+                        if getattr(self, "_read_velocity", True):
+                            if self._groupSyncRead.isAvailable(
                                 dxl_id,
                                 ADDR_PRESENT_VELOCITY,
                                 LEN_PRESENT_VELOCITY,
-                            )
-                            # sign correction for 32-bit two's complement
-                            if velocity > 0x7FFFFFFF:
-                                velocity -= 0x100000000
-                            _velocities[i] = velocity
-                        else:
-                            raise RuntimeError(
-                                "Failed to get velocity for Dynamixel with "
-                                f"ID {dxl_id}"
-                            )
+                            ):
+                                velocity = self._groupSyncRead.getData(
+                                    dxl_id,
+                                    ADDR_PRESENT_VELOCITY,
+                                    LEN_PRESENT_VELOCITY,
+                                )
+                                # sign correction for 32-bit two's complement
+                                if velocity > 0x7FFFFFFF:
+                                    velocity -= 0x100000000
+                                _velocities[i] = velocity
+                            else:
+                                raise RuntimeError(
+                                    "Failed to get velocity for Dynamixel with "
+                                    f"ID {dxl_id}"
+                                )
                         # position
                         if self._groupSyncRead.isAvailable(
                             dxl_id, ADDR_PRESENT_POSITION, LEN_PRESENT_POSITION
@@ -522,8 +655,14 @@ class DynamixelDriver(DynamixelDriverProtocol):
                                 "Failed to get joint angles for Dynamixel with "
                                 f"ID {dxl_id}"
                             )
+                    for dxl_id, angle in self._optional_joint_angles.items():
+                        _joint_angles[self._id_to_index[dxl_id]] = angle
                     self._joint_angles = _joint_angles
                     self._velocities = _velocities
+                    # Publish the newest arm sample before polling an optional
+                    # servo. A timeout here can delay only the button update,
+                    # never the six-joint state already visible to control.
+                    self._poll_optional_joint_positions()
         except Exception as exc:  # noqa: BLE001
             self._read_error = exc
             self._stop_thread.set()
