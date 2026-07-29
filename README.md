@@ -1341,42 +1341,64 @@ colcon build --symlink-install
 
 ## 附录 E：本次实采数据格式与真实帧示例
 
-本节对应 2026-07-22 联调采集的数据集：
+本节对应 2026-07-29 代码验证采集的数据集：
 
 ```text
-/home/xiaohei/.cache/huggingface/lerobot/local/ur5_linkerhand_matrix_touch_dataset
+/home/xiaohei/.cache/huggingface/lerobot/local/ur5_linkerhand_matrix_touch_dataset1
 ```
 
-以下内容来自对 `info.json`、Parquet 和两路 MP4 的只读回读。该数据集采用 LeRobot v3.0 格式，`robot_type=ur5_linkerhand_o6`，包含 2 个 Episode、1360 帧、1 个任务，采样率为 30 fps。当前任务文本为 `pick up the cube`。
+以下内容来自对 `info.json`、全部 Parquet 和两路 MP4 的只读回读。该数据集仅用于验证采集代码与数据链路，不作为训练集。验收确认其采用正确的 LeRobot v3.0 格式，`robot_type=ur5_linkerhand_o6`，包含 5 个 Episode、3944 帧、1 个任务，采样率为 30 fps。当前任务文本为 `pick up the cube`。
+
+本次格式与完整性检查结果：
+
+- 3944 行数据与 `info.json`、Episode metadata 完全一致，全局 `index=0..3943` 连续；
+- 每个 Episode 的 `frame_index` 均从 0 连续递增，`timestamp=frame_index/30`；
+- state/action/touch 的 dtype、shape 和 names 均与采集代码 schema 一致；
+- 所有数值均为有限值，O6 state/action 与触觉值均在 0～255 范围内；
+- 8 个 MP4 均为 AV1、640×480、30 fps，可全量无错误解码，视频帧数与对应 Parquet 行数一致；
+- 使用 LeRobot `pyav` 后端可跨全部 Episode 边界正常回读 state、action、touch、base/wrist 图像和 task。
 
 ### E.1 磁盘目录结构
 
 ```text
-ur5_linkerhand_matrix_touch_dataset/
+ur5_linkerhand_matrix_touch_dataset1/
 ├── data/
-│   └── chunk-000/file-000.parquet
+│   └── chunk-000/
+│       ├── file-000.parquet
+│       ├── file-001.parquet
+│       ├── file-002.parquet
+│       └── file-003.parquet
 ├── meta/
-│   ├── episodes/chunk-000/file-000.parquet
+│   ├── episodes/chunk-000/
+│   │   ├── file-000.parquet
+│   │   ├── file-001.parquet
+│   │   ├── file-002.parquet
+│   │   └── file-003.parquet
 │   ├── info.json
 │   ├── stats.json
 │   └── tasks.parquet
 └── videos/
-    ├── observation.images.base/chunk-000/file-000.mp4
-    └── observation.images.wrist/chunk-000/file-000.mp4
+    ├── observation.images.base/chunk-000/file-{000..003}.mp4
+    └── observation.images.wrist/chunk-000/file-{000..003}.mp4
 ```
 
-- `data/...parquet` 保存 state、action、touch 和各类索引，共 1360 行；
-- `videos/...mp4` 分别保存 base 与 wrist 相机画面，两路均为 AV1、640×480、30 fps、1360 帧；
+- `data/...parquet` 保存 state、action、touch 和各类索引，共 3944 行；
+- `videos/...mp4` 分别保存 base 与 wrist 相机画面；每个 data file 都有对应的两路视频文件；
 - `meta/episodes/...parquet` 保存 Episode 长度、数据行范围、视频时间范围和分 Episode 统计；
 - `meta/tasks.parquet` 将 `task_index=0` 映射为 `pick up the cube`；
 - `meta/info.json` 声明完整 feature schema，`meta/stats.json` 保存全数据集统计量。
 
-两个 Episode 的边界为：
+5 个 Episode 的边界为：
 
-| Episode | 数据集全局索引 | Episode 内帧号 | 帧数 | 时长 | MP4 时间范围 |
-|---:|---|---|---:|---:|---|
-| 0 | `0..825` | `0..825` | 826 | 27.533 s | `[0.000, 27.533)` |
-| 1 | `826..1359` | `0..533` | 534 | 17.800 s | `[27.533, 45.333)` |
+| Episode | 数据集全局索引 | Episode 内帧号 | 帧数 | 时长 | data/video file | MP4 时间范围 |
+|---:|---|---|---:|---:|---|---|
+| 0 | `0..588` | `0..588` | 589 | 19.633 s | `file-000` | `[0.000, 19.633)` |
+| 1 | `589..1442` | `0..853` | 854 | 28.467 s | `file-000` | `[19.633, 48.100)` |
+| 2 | `1443..2193` | `0..750` | 751 | 25.033 s | `file-001` | `[0.000, 25.033)` |
+| 3 | `2194..2940` | `0..746` | 747 | 24.900 s | `file-002` | `[0.000, 24.900)` |
+| 4 | `2941..3943` | `0..1002` | 1003 | 33.433 s | `file-003` | `[0.000, 33.433)` |
+
+`file-000` 同时容纳 Episode 0 和 1，并通过连续的视频时间区间区分；这是 LeRobot 正常的文件打包方式，不要求一个 Episode 独占一个文件。
 
 ### E.2 单帧逻辑数据格式
 
@@ -1417,52 +1439,74 @@ axis 2 / column: 0..3
 
 ### E.3 一条真实数据示例
 
-下例来自数据集全局 `index=684`，即 Episode 0 的 `frame_index=684`。state/action 小数仅为文档显示而保留 4 位；触觉矩阵值、索引和任务均来自该真实帧。
+下例来自数据集全局 `index=1970`，即 Episode 2 的 `frame_index=527`。该帧同时记录到拇指和食指触觉，便于展示三维触觉 tensor。state/action 小数仅为文档显示而保留 6 位；触觉矩阵值、索引和任务均来自该真实帧，没有人为填充值。
 
 ```json
 {
-  "index": 684,
-  "episode_index": 0,
-  "frame_index": 684,
-  "timestamp": 22.8,
+  "index": 1970,
+  "episode_index": 2,
+  "frame_index": 527,
+  "timestamp": 17.566668,
   "task_index": 0,
   "task": "pick up the cube",
   "observation.state": [
-    -0.3617, -1.9568, 2.1123, -1.9480, -1.8262, 1.4390,
-    73.0, 47.0, 58.0, 49.0, 36.0, 27.0
+    0.079999, -1.235720, 1.958853, -3.000472, -1.561863, 1.277068,
+    86.0, 66.0, 116.0, 58.0, 70.0, 48.0
   ],
   "action": [
-    -0.4372, -1.8501, 1.9805, -1.9113, -1.7748, 1.3837,
-    70.0, 48.0, 58.0, 49.0, 36.0, 27.0
+    0.079767, -1.296121, 2.000295, -2.985204, -1.561592, 1.276272,
+    82.0, 66.0, 112.0, 56.0, 70.0, 48.0
   ],
   "observation.touch": {
     "shape": [5, 10, 4],
     "finger_order": ["thumb", "index", "middle", "ring", "little"],
     "thumb": [
-      [0,   0,   0,  0],
-      [0,   0,   0,  0],
-      [0,  20,   6,  0],
-      [0,  73,  22,  0],
-      [79, 102, 88,  0],
-      [101,113,116, 52],
-      [0,  82,  93,  0],
-      [0,  43,  55, 78],
-      [141,108, 90, 84],
-      [34, 57,  46,  0]
+      [0, 0,  0, 0],
+      [0, 0, 76, 0],
+      [0, 0,  0, 0],
+      [0, 0,  0, 0],
+      [0, 0, 22, 0],
+      [0, 0,  0, 0],
+      [0, 0,  0, 0],
+      [0, 0, 40, 0],
+      [0, 0,  0, 0],
+      [0, 0,  0, 0]
     ],
-    "index":  [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+    "index": [
+      [0,  0, 173, 168],
+      [0, 50, 138, 158],
+      [0,  0,  52,   0],
+      [0,  0,   0,   0],
+      [0,  0,   0,   0],
+      [0,  0,   0,   0],
+      [0,  0,   0,   0],
+      [0,  0,   0,   0],
+      [0,  0,   0,   0],
+      [0,  0,   0,   0]
+    ],
     "middle": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
     "ring":   [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
-    "little": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+    "little": [
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0]
+    ]
   },
   "video_lookup": {
-    "observation.images.base": "videos/observation.images.base/chunk-000/file-000.mp4 @ 22.8 s",
-    "observation.images.wrist": "videos/observation.images.wrist/chunk-000/file-000.mp4 @ 22.8 s"
+    "observation.images.base": "videos/observation.images.base/chunk-000/file-001.mp4 @ 17.566668 s",
+    "observation.images.wrist": "videos/observation.images.wrist/chunk-000/file-001.mp4 @ 17.566668 s"
   }
 }
 ```
 
-上面的 `observation.touch` 为便于阅读而按五指名称展开；Parquet 中实际保存的是 shape 为 `(5,10,4)` 的三维张量，而不是带 `thumb/index/...` 键的 JSON object。该帧是在轻力抓取毛巾的场景中采集，只有拇指区域形成了明显压力，其余四指矩阵为 0 反映的是本帧接触力度和接触位置，**不能仅凭这一帧判断其他手指的触觉链路异常**。为保持“真实数据示例”的含义，文档没有向该帧人为填充不存在的非零值。
+上面的 `observation.touch` 为便于阅读而按五指名称展开；Parquet 中实际保存的是 shape 为 `(5,10,4)` 的三维张量，而不是带 `thumb/index/...` 键的 JSON object。该真实帧有 9 个非零触觉单元，触觉合值为 877，最大单元值为 173。拇指与食指出现非零值，其余手指为 0 只描述该帧的实际接触位置和力度，不代表格式缺失或链路故障。
 
 ### E.4 推荐回读方式
 
@@ -1472,11 +1516,11 @@ axis 2 / column: 0..3
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 dataset = LeRobotDataset(
-    "local/ur5_linkerhand_matrix_touch_dataset",
+    "local/ur5_linkerhand_matrix_touch_dataset1",
     video_backend="pyav",
 )
 
-sample = dataset[684]
+sample = dataset[1970]
 print(sample["observation.state"].shape)        # torch.Size([12])
 print(sample["action"].shape)                   # torch.Size([12])
 print(sample["observation.touch"].shape)        # torch.Size([5, 10, 4])
