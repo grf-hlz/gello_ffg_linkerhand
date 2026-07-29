@@ -1091,6 +1091,35 @@ lsof /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
 groups xiaohei
 ```
 
+### 如何解读运行中的 `-3001/-3002` warning
+
+结论是：目前功能正常，但 Dynamixel 通信存在少量瞬时丢包，不建议直接把 warning 隐藏。错误码定义可在本机 Dynamixel SDK 的 `/home/xiaohei/miniconda3/envs/gello_ffg_linkerhand/lib/python3.11/site-packages/dynamixel_sdk/robotis_def.py:48` 附近核对：
+
+- `-3001 / COMM_RX_TIMEOUT`：没有在超时时间内收到完整状态包；
+- `-3002 / COMM_RX_CORRUPT`：收到的状态包不正确，可能不完整或校验失败。
+
+对当前 30 Hz 六轴读取和 10 Hz 可选夹爪读取的具体影响如下：
+
+- 六轴出现一次 `(1/5)`：本次 30 Hz 采样失败，UR5 暂时保持上一目标约 `33 ms`；
+- 出现 `(2/5)`：表示连续丢了两次，约 `67 ms`；
+- 随后又回到 `(1/5)`：表示中间已经读成功，连续失败计数清零后又发生了一次新丢包；
+- ID 7 失败：该时间段夹爪安全按钮保持上次状态；“通信已恢复”表示下一次读取成功。若按下和松开都发生在掉包期间，这次按钮事件可能被漏掉；
+- 达到 `(5/5)`：程序会认为 GELLO 主六轴通信不可靠并安全停止。
+
+按该次实机日志顺序，warning 主要集中在 `Start` 之前；从 `Time passed: 0.56` 到 `380.75` 没再看到六轴 warning，因此该运行阶段总体稳定，数据集原目录恢复也正常。对应的内核日志检查窗口内还有以下证据：
+
+- GELLO FTDI 稳定连接为 `ttyUSB1`，并已直连 USB 根端口；
+- `10:08` 连接后没有新的 GELLO FTDI `error -71` 或 `USB disconnect`；
+- 另一个 CH341 设备仍发生过重连，但它不是 GELLO 的 FTDI。
+
+因此，这一批日志更像 Dynamixel TTL 总线启动阶段的偶发丢包，而不是 GELLO FTDI 再次从操作系统消失。建议按以下标准判断：
+
+- 只在启动时偶发几次、运行中不卡顿：可以继续使用，但正式采集前先空跑 `10 min`；
+- 运行中每秒反复出现、开始出现 `(2/5)` 以上或机械臂肉眼卡顿：停止采集，检查 GELLO 供电、ID 7 接头、1～7 号菊花链线缆和公共地；
+- 出现 `(5/5)`、`SerialException`、`error -71` 或 `USB disconnect`：立即停止，按严重通信故障处理。
+
+这些软件按钮不能替代 UR 硬件急停；尤其夹爪通道掉包期间，应优先使用示教器急停保证安全。
+
 ### 遥操运行中报 `SerialException: device ... returned no data`
 
 这条异常来自 GELLO leader 的 FTDI 串口，不是 UR5 的网络连接。本轮内核日志在故障时刻明确记录：
