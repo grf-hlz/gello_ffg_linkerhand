@@ -1,6 +1,6 @@
 # UR5-CB3 + Linker Hand O6 + FFG（ROS 2 双工作区）融合集成说明
 
-> 更新时间：2026-07-29
+> 更新时间：2026-08-05
 > 适用目录：`gello_linkerhand/`、`ros2_hand_ws/`、`ros2_ffg_ws/`  
 > 运行平台：Ubuntu + ROS 2 Jazzy + Conda `gello_ffg_linkerhand`
 
@@ -16,7 +16,11 @@
 
 > **2026-07-28 跟随与原目录恢复修复：** GELLO 1～6 号关节改为 30 Hz 位置专用读取，第 7 号夹爪改为 10 Hz 独立容错读取；夹爪首帧真实数据到达前不会产生按钮事件，避免恢复通信时误暂停 UR5。明确为 `0 Episode / 0 Frame` 的中断数据集会在同一目录原地恢复，不再生成 `.incomplete-*` 目录。软件限频不能修复 USB `error -71` 物理掉线，实机复测前仍必须稳定 FTDI 线缆、Hub 供电和接地。
 
-> **2026-07-29 LeRobot v3 批次保存修正：** `Q` 只结束并保存当前 Episode，保持当前批次 writer 打开；同一次程序运行内的后续 Episode 会按 v3 规则合并进当前 Parquet/MP4，直到文件达到容量阈值。`Esc` 或正常 `Ctrl+C` 才统一 `finalize()` 整批数据。以后用同一 `repo_id` 启动时，程序会在原数据集目录、原 metadata 和下一个 Episode 序号上继续追加；新批次会在该目录内使用下一个物理数据/视频文件，既不新建数据集目录，也不覆盖旧批次。UR5 安全回位和衔接的默认限幅也由每周期 `0.01 rad` 提高到 `0.015 rad`。
+> **2026-08-03 LeRobot v3 Episode 确认与批次保存：** `Q` 只结束当前 Episode、输出该条轨迹的墙钟采集诊断，并把它留在尚未提交的 buffer；随后按 `K` 才保留、编码并加入当前批次，按 `D` 则只删除这条未提交轨迹，不影响历史 Episode。writer 在按 `K` 后仍保持打开，同一次程序运行内的后续 Episode 会按 v3 规则合并进当前 Parquet/MP4；`Esc` 或正常 `Ctrl+C` 才统一 `finalize()` 整批数据。以后用同一 `repo_id` 启动时，程序会在原数据集目录和下一个 Episode 序号上继续追加。
+
+> **2026-08-03 右手矩阵触觉可视化：** 采集命令增加默认关闭的 `--touch-visualizer`。显式传入后，主控会在隔离且较低优先级的 ROS 2 子进程中只启动 `pressure_diagram`：左侧显示右手五指压力波形，右侧显示五个 O6 `10×4` 热力图；窗口只订阅触觉 topic，不发布关节命令，也不会启动 `gui_control.launch.py`。退出遥操时会同步关闭整个可视化进程组。
+
+> **2026-08-05 30 fps 漏帧诊断与优化闭环：** 先用每条 Episode 的单调时钟计数确认原链路实测只有 `19.493 fps`、漏点 `34.752%`；随后依次将两路 PNG 改为 8 线程异步写入、两路相机/机器人并行读取、相机服务后台连续采集最新帧、ZMQ v2 透传 RealSense `frame_number`、重复帧轻量响应、正式链路 RGB-only、双相机新帧门控，并把终端计时刷新限制为 2 Hz。最终三次实测为 `29.752 / 29.795 / 29.787 fps`，综合漏点约 `0.64%`，最大相邻帧间隔约 `42.4 ms`；原来约 `66.9 ms` 的整周期停顿已消除，严重漏帧问题已解决，剩余为操作系统/双相机相位造成的轻微调度抖动。
 
 ---
 
@@ -59,7 +63,7 @@
 4. **不同设备频率解耦**：UR 控制循环默认 100 Hz；FFG/O6 约 30 Hz；LeRobot 录制严格按 30 fps 的时间栅格取样。
 5. **记录实际状态**：`observation.state[6:12]` 来自 O6 实际状态 topic；`action[6:12]` 才是手套给出的目标值。
 6. **触觉不允许静默失效**：启用触觉采集时，开始录制前必须收到新鲜、shape 正确的矩阵；录制中矩阵中断会丢弃当前未完成 Episode。
-7. **批内合并、批末固化**：按 `Q` 将当前 Episode 加入仍然打开的采集批次，后续 Episode 复用当前 Parquet/MP4；按 `Esc` 或正常 `Ctrl+C` 时才统一 `finalize()`。看到“当前采集批次已 finalize”后，才能确认整批可被下次启动重新加载。
+7. **逐条确认、批内合并、批末固化**：按 `Q` 停止当前 Episode 并显示诊断，按 `K` 才加入仍然打开的采集批次，按 `D` 只删除当前未提交 Episode；后续保留的 Episode 复用当前 Parquet/MP4，按 `Esc` 或正常 `Ctrl+C` 时才统一 `finalize()`。
 8. **UR5 运动与录制状态解耦**：`Q` 只结束当前 Episode，不自动改变 UR5 运动状态；GELLO 夹爪负责暂停/安全回位后恢复，`Space` 是全局回位并保持暂停命令。
 
 ### 0.4 控制流与数据流
@@ -138,6 +142,39 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 | 打印 `ROS 2 输入就绪` 后看起来“卡住” | 该行只表示 FFG 与 O6 状态就绪，之后还要读取两路相机、校验 12 维链路并做 UR/GELLO 起始对齐 | 主控现逐阶段打印进度；若停在某一行，可直接定位是相机、follower、GELLO 还是起始对齐问题 |
 
 本轮还只读确认了 UR Dashboard 状态为 `RUNNING`、安全模式为 `NORMAL`、程序处于运行状态。发生停机时 UR follower 的 6001 请求和 RTDE 状态仍正常，因此不能把 GELLO USB 断链误判为 UR 网络断开。
+
+### 0.7 2026-08-03～08-05 两项新增功能闭环
+
+#### 0.7.1 自动打开右手触觉波形与 `10×4` 热力图
+
+这项功能不是把 `gui_control.launch.py` 塞进采集进程，而是复用 SDK 中只读的 `pressure_diagram`，并为采集场景补上一层安全的进程管理：
+
+1. `run_teleop_linkerhand.py` 增加布尔参数 `--touch-visualizer`，默认值为 `False`。只有同时启用 `--use-save-interface`、触觉采集且不是 mock 时才尝试启动，因此只传 `--use-save-interface` 不会弹窗；
+2. 新增 `gello/utils/touch_visualizer.py`，从当前仓库自动寻找 `ros2_hand_ws/install/setup.bash`，清除 Conda 的 Python/Qt 路径后再启动系统 ROS 2，避免 Conda Python 3.11 与 ROS 2 Jazzy Python 3.12、Qt 插件互相污染；
+3. 子进程实际执行 `nice -n 5 ros2 launch pressure_diagram pressure_diagram.launch.py hand_type:=right`，使用独立进程组。窗口启动失败只给出告警，不会绕过触觉 readiness 检查，也不会中断遥操；主控退出时依次用 `SIGINT / SIGTERM / SIGKILL` 有界关闭整个进程组；
+4. `pressure_diagram.launch.py` 增加 `hand_type` 参数并默认右手；GUI 默认订阅 `/cb_right_hand_matrix_touch_mass` 和 `/cb_right_hand_matrix_touch`，左侧绘制五指合值波形，右侧按真实二维 shape 绘制五个热力图，O6 初始布局由旧的 `12×6` 改为 `10×4`；
+5. GUI 的 QoS 队列缩小为 5，只显示最新触觉；Qt/ROS spin 从 1 ms 空轮询调整为 5 ms，降低额外 CPU 负载。该节点没有控制 publisher，所以不会与 FFG/O6 遥操抢夺灵巧手命令源。
+
+因此，触觉窗口与采集主控是“同一生命周期、不同 Python 环境、只读订阅”的关系。需要窗口时显式加入 `--touch-visualizer`；不需要、无桌面或做性能对照时删掉该参数即可。
+
+#### 0.7.2 Episode 漏帧判断、性能修复与 `K/D` 二次确认
+
+原流程按 `Q` 后直接保存，既无法判断刚采完的轨迹是否漏帧，也没有机会只删除当前坏轨迹。现在的状态流为：
+
+```text
+待机 ──S──> 录制中 ──Q──> 待确认
+                         ├──K──> 编码并加入当前批次 ──> 待机
+                         └──D──> 清理当前 buffer/临时图片 ──> 待机
+```
+
+具体实现分为四层：
+
+1. **只读时序诊断**：录制使用 `time.monotonic()` 保存开始时间、每个实际入库帧时间、理想 30 fps 截止点、跨过的截止点数量、最大调度延迟和最大相邻帧间隔。按 `Q` 后只统计当前 Episode，输出墙钟时长、有效墙钟帧率和漏点比例；诊断字段不写入数据集，不改变 LeRobot 的 `fps/timestamp`，也不会复制旧帧补齐；
+2. **非阻塞 K/D 状态机**：`keyboard_interface.py` 在 `Q` 后进入橙色待确认状态。`K` 等待异步图片队列完成后调用 `save_episode()`，但保持 writer 打开以继续当前批次；`D` 只清空尚未提交的 Episode buffer 与临时 PNG，不回滚、不改写历史 Parquet/MP4。等待确认时遥操仍运行但禁止再次按 `S`；若直接 `Esc` 或正常 `Ctrl+C`，按防丢数据策略自动保留；
+3. **按诊断结果逐步消除瓶颈**：首次实测 `18.878 s / 368 帧 / 19.493 fps / 34.752%`，定位到主线程同步压缩两张 PNG 平均约需 `47.250 ms`，于是改为默认 8 个图片写入线程；随后将 wrist/base 相机读取放到固定线程并与 follower 并行。剩余约 `1.15%～1.76%` 漏点和 `66.9 ms` 间隔进一步定位为请求驱动相机卡在 30 Hz 边界，于是改为相机后台连续采集单帧缓存、ZMQ v2 立即读取最新帧、缓存未变化不重传图像、正式主控只传 RGB，并以两台 RealSense 的真实 `frame_number` 同时前进作为 `add_frame()` 条件；终端 `Time passed` 也限制为 2 Hz；
+4. **实机闭环结果**：同一套 30 fps 配置连续三次得到 `486/543/674` 帧，有效帧率 `29.752/29.795/29.787 fps`，漏点 `0.816%/0.549%/0.590%`，综合约 `0.64%`；最大相邻间隔 `42.417 ms`，不再出现接近两个周期的 `66.9 ms` 停顿。当前建议保留标准为漏点率 `<1%`、有效帧率 `≥29.5 fps`、最大相邻间隔 `<50 ms`；超过 `2%`、重新接近 `66.7 ms` 或触觉接触瞬间明显卡顿时按 `D` 重采。
+
+这里所说“解决漏帧”是指已经消除原来由同步写图和请求驱动相机造成的严重、可复现漏帧；诊断仍故意采用严格标准，只要跨过一个理想采样点就会计数，因此操作系统调度和两台非硬同步相机造成的少量亚百分比抖动仍会如实显示，而不会被隐藏成虚假的 30 fps。
 
 ---
 
@@ -221,17 +258,24 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 ### A.3 LeRobot 数据采集
 
-#### 10. `gello/utils/control_utils.py`、`gello/utils/arm_safety.py`
+#### 10. `gello/utils/control_utils.py`、`gello/env.py`、`gello/utils/arm_safety.py`
 
-- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；修复中断后的同名 `repo_id` 追加；增加 UR5 暂停、回安全姿态和平滑恢复的状态机。
-- **Why**：旧夹爪/旧触觉 schema 不能混写；同时 LeRobot v3 的 writer 需要在整批采集结束时显式 `finalize()`，否则 Parquet 可能缺少 footer，但每条 Episode 都提前 `finalize()` 又会破坏批内文件合并。机械臂暂停与恢复也不能直接在高频循环中瞬间切换目标。
+- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；修复中断后的同名 `repo_id` 追加；为每条 Episode 增加真实墙钟采集诊断；将两路 PNG 改为异步写盘，将相机改成后台持续采集并用真实帧号阻止重复画面入库；增加 UR5 暂停、回安全姿态和平滑恢复的状态机。
+- **Why**：旧夹爪/旧触觉 schema 不能混写；同时 LeRobot v3 的 writer 需要在整批采集结束时显式 `finalize()`，否则 Parquet 可能缺少 footer，但每条 Episode 都提前 `finalize()` 又会破坏批内文件合并。原实现还在采集主线程内同步压缩两张 PNG，并让 30 fps 录制逐次阻塞等待恰好 30 Hz 的两路相机，完全没有调度余量。机械臂暂停与恢复也不能直接在高频循环中瞬间切换目标。
 - **How**：
   - `TOUCH_NAMES=[finger,row,column]` 声明三个轴，五指语义顺序固定为拇、食、中、无名、小；
   - 每帧保持三维 shape，验证有限值和 O6/触觉的 0～255 范围；
   - 100 Hz 控制循环按理想时间栅格降采样为 30 fps；
+  - 新建和续采数据集默认都启用 8 个 LeRobot 图像写入线程（两路相机各按 4 个配置），主循环只入队；`K`、`D`、异常清理和退出时会先等待队列完成，保证不会在图片尚未写完时编码或删除；
+  - 两个相机服务各自在后台持续执行 `wait_for_frames()` 并只缓存最新帧；wrist/base 客户端分别使用固定的单工作线程并行轮询缓存，同时主线程读取 follower，保持 ZMQ socket 的线程亲和性；
+  - 相机 v2 响应携带 RealSense color frame 的 `frame_number`、硬件时间戳和服务端序号；缓存未变化时只返回轻量标记，主控复用本地数组，不再次传输整张图；
+  - 正式采集要求 wrist/base 两个 `frame_number` 都比上一条已保存帧前进才调用 `add_frame()`；相同帧只等待下一轮，绝不复制旧图补齐 30 fps，元数据缺失时拒绝开始，录制中帧号回退或丢失则丢弃当前 Episode；
+  - `Time passed` 终端显示最多刷新 2 Hz，不再在每个控制周期强制刷新终端；
+  - 每次实际保存帧时只用 `time.monotonic()` 记录内存计数，按 `Q`/`Esc` 后输出墙钟时长、有效帧率、错过采样点、最大调度延迟和最大相邻帧间隔；这些诊断不写入数据集、不复制旧帧，也不改变 LeRobot 的名义时间戳；
   - 追加已有数据集前核对 fps、dtype、shape 和 names；
   - 同一 `repo_id` 使用进程级文件锁，第二个采集进程会明确拒绝启动，避免并发写坏数据；
-  - 按 `Q` 只执行 `save_episode()` 并回到待机，保持当前 writer 打开；同一程序批次内的 Episode 按 LeRobot v3 容量阈值自动合并到当前 Parquet 和两路 MP4；
+  - 按 `Q` 只停止采样、输出当前 Episode 诊断并进入非阻塞确认状态；按 `K` 才执行 `save_episode()`，按 `D` 则清空当前 buffer 和临时图片，历史数据不受影响；确认前禁止按 `S` 开始下一条；
+  - 按 `K` 保存后保持当前 writer 打开，同一程序批次内的 Episode 按 LeRobot v3 容量阈值自动合并到当前 Parquet 和两路 MP4；
   - 按 `Esc` 或正常 `Ctrl+C` 时统一关闭 writer 并 `finalize()`；以后以同一 `repo_id` 重启时仍打开原数据集目录，从下一个 Episode 继续，新批次使用目录内的下一个物理文件而不覆盖旧批次；
   - 若退出时 Episode 尚未完成，删除其临时图片并清空 buffer；如果上次只留下明确的 `total_episodes=0` 且 `total_frames=0` 半成品，则只清理该零帧目录并在相同路径原地恢复，不改名、不创建 `.incomplete-*`；
   - `ArmSafetyController` 使用 `FOLLOWING / PAUSED / RESETTING / SYNCING` 状态；回位和恢复衔接阶段默认每周期每关节最多变化 `0.015 rad`，避免恢复跟随时从 home 瞬跳到 GELLO 当前姿态；
@@ -243,10 +287,13 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 - **Why**：任何一路仍是默认值时开始采集，都会产生看似合法但实际错误的数据；结束 Episode 后调整桌面时，UR5 也必须能与 GELLO 解耦并保持，而恢复时不能突然追赶主臂。
 - **How**：
   - 纯遥操只要求 FFG + O6 状态；启用保存且未指定 `--no-touch` 时，再要求 `hand_touch_ready`；
+  - 正式遥操相机客户端使用最新缓存模式且只请求 RGB；depth 仍可供旧客户端/相机诊断使用，但不再序列化到采集主控；
   - 依次打印“ROS 2 输入就绪”“读取两路相机与 follower 初始观测”“校验 12 维控制链路”“机械臂移动到 GELLO 起始位姿”，便于定位卡在哪一层；
   - 机械臂起始检查只作用于前六维，最大允许偏差为 `0.5 rad`；插值步数使用 `ceil(max_error / 0.01)`，每步不超过 `0.01 rad`，并排除重复发送起点；
   - GELLO 夹爪首按时锁住 UR5 当前六关节；再次按下时先限速回到 `[0, -1.57, 1.57, -1.57, -1.57, 0]`，到位后再限速衔接 GELLO 当前目标并恢复直接跟随；
   - `Space` 优先级最高：无论正在跟随、暂停、回位、衔接还是录制，都会改为回上述安全姿态并在到位后保持暂停；自动运动过程中再次按 GELLO 夹爪会立即取消自动过程并原地暂停；
+  - 需要触觉可视化时，采集命令显式传入 `--touch-visualizer`；主控会在隔离的 ROS 2 子进程中启动右手 `pressure_diagram`，该窗口只订阅矩阵触觉，不会启动以 30 Hz 发布关节命令的 `gui_control`，主控退出时会同步关闭；
+  - 触觉可视化默认关闭；未传 `--touch-visualizer` 时不启动窗口。缺少桌面会话、ROS 2 workspace 或 Qt 依赖时只打印明确告警，触觉 readiness 与录制中断保护仍由采集主流程独立执行；
   - 异常时打印 `[run_teleop] ❌ 遥操已安全停止` 并向上抛出，`finally` 关闭 leader、follower 的 ZMQ 客户端和全部相机客户端；Terminal 5 的 follower 服务仍按停止顺序单独退出。
 
 #### 12. `experiments/launch_nodes.py`
@@ -269,18 +316,21 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 - **Why**：无硬件也要验证协议 v3、三维恢复、readiness 和跨 ROS/Conda 边界的数据顺序。
 - **How**：Conda 测试直接验证 ZMQ 双向通信；系统 Python 测试创建临时 ROS 节点发布五指 JSON，并确认 Wrapper 收到的 shape 和 200 个值完全一致。
 
-#### 15. `tests/test_lerobot_schema.py`、`tests/test_lerobot_append.py`、`tests/test_arm_safety.py`
+#### 15. `tests/test_camera_background_protocol.py`、`tests/test_lerobot_schema.py`、`tests/test_lerobot_append.py`、`tests/test_lerobot_recording_diagnostics.py`、`tests/test_robot_env_parallel_cameras.py`、`tests/test_arm_safety.py`
 
-- **What**：使用已安装的 `lerobot` 创建临时 v3 数据集，验证 schema、同批 Episode 文件合并、关闭后以同一 `repo_id` 在原目录续采、0 Episode 中断恢复，以及纯 NumPy 的 UR5 安全状态机。
+- **What**：使用已安装的 `lerobot` 创建临时 v3 数据集，并用本地 ZMQ 假相机验证后台采集、帧元数据、RGB-only、重复帧门控、schema、同批 Episode 文件合并、原目录续采、0 Episode 中断恢复、墙钟采集诊断，以及纯 NumPy 的 UR5 安全状态机。
 - **Why**：schema 与中断恢复不能只靠静态字典推测；暂停、回位、恢复过程也必须证明单周期关节变化受限且不会修改 O6 action。
-- **How**：确认 12/12/`(5,10,4)`、轴 names、两路 480×640×3 视频和 30 fps；实际编码同批两个 Episode，确认它们共用一个数据文件和每相机一个合并视频，再关闭批次、以同一 `repo_id` 重启并在原目录追加第三个 Episode；验证零帧半成品在同一路径恢复且不产生 `.incomplete-*`、同名并发 writer 被拒绝；覆盖六轴位置专用读取、夹爪掉包隔离、夹爪首帧恢复不误触发、迟滞/去抖、首按暂停、再按回位后平滑恢复、空格回位后保持暂停和六维 `start_joints` 兼容。
+- **How**：确认 12/12/`(5,10,4)`、轴 names、两路 480×640×3 视频和 30 fps；验证无客户端请求时相机仍抓帧、重复轮询复用客户端缓存、RGB-only 不返回 depth、旧协议仍等待并返回新 RGB+depth、元数据正确进入 `RobotEnv`、相同双相机帧号不会写入且缺元数据拒绝开始；验证 2 Hz 终端刷新、默认 8 线程异步写图及安全关闭；实际编码并验证同批合并、原目录续采、K/D、零帧恢复、同名并发拒绝；覆盖墙钟漏点判断、UR5 安全状态机和 GELLO 通信保护。
 
 #### 16. `gello/cameras/realsense_camera.py`、`gello/zmq_core/camera_node.py`、`experiments/launch_camera_nodes.py`
 
-- **What**：让两路 RealSense 在服务绑定前完成预热，增加有界请求、明确错误、父子进程监视和完整清理。
-- **Why**：旧服务会把空闲等待打印成 `Timeout in Camera Server`；设备枚举成功但不出帧时，主控又会无限等在第一次观测；异常退出还可能留下占用 5000/5001 的孤儿进程。
+- **What**：让两路 RealSense 在服务绑定前完成预热，随后由独立线程持续抓取最新 frameset；增加 v2 帧元数据/轻量缓存协议、有界请求、明确错误、父子进程监视和完整清理。
+- **Why**：请求驱动的 `wait_for_frames()` 会把主控锁在相机 30 Hz 边界，偶尔直接跨成约 66.9 ms；旧服务还会把空闲等待打印成超时，设备枚举成功但不出帧时主控会无限等在第一次观测，异常退出也可能留下占用端口的孤儿进程。
 - **How**：
   - 每个子进程先读取一帧 RGB/depth，成功后才绑定对应端口；预期日志包含 `Camera warmup passed` 和两种 shape；
+  - 服务启动后即使没有客户端也持续采集，只保留最新 RGB/depth 和帧元数据，不建立无界队列；
+  - 新客户端可请求“立即返回最新帧”；若服务端序号未变化，仅返回 `unchanged` 和元数据。正式采集设置 `include_depth=False`，因此新帧也只序列化 RGB；
+  - 旧客户端只发送 `img_size` 的协议仍会等待下一张新帧并收到原有 `(rgb, depth)` tuple；
   - 客户端设置 `SNDTIMEO` / `RCVTIMEO=6000 ms` 与 `LINGER=0`，超时错误包含具体 `tcp://host:port`；
   - 服务端空闲的 1 秒轮询不再打印错误，真实相机读取异常会以结构化错误返回客户端；
   - 父进程监视子进程意外退出；`Ctrl+C` 后 terminate/join 子进程；相机、socket 和 ZMQ Context 都有显式 `close()`。
@@ -299,7 +349,7 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 ### A.5 ROS 2 工作区与删除项
 
-本轮矩阵接入**没有改写** `ros2_hand_ws` 或 `ros2_ffg_ws` 的官方源文件。现有 `linker_hand_sdk` 已根据 `touch_type` 从 O6 读取五指矩阵并发布 `/cb_right_hand_matrix_touch`；融合层订阅并严格校验该 topic 即可，无需再创建 SDK/CAN 连接。
+矩阵采集与 CAN 链路**没有改写** `linker_hand_sdk` 驱动或 `ros2_ffg_ws`：现有驱动已根据 `touch_type` 从 O6 读取五指矩阵并发布 `/cb_right_hand_matrix_touch`，融合层订阅并严格校验该 topic 即可，无需再创建 SDK/CAN 连接。采集联动只调整了同一工作区内的只读 `pressure_diagram`，让它默认选择右手并正确显示 O6 的 `10×4` 矩阵。
 
 | 删除项 | 删除原因 | 当前替代 |
 |---|---|---|
@@ -364,6 +414,12 @@ O6 CAN 驱动和 bridge 的系统依赖：
 ```bash
 sudo apt update
 sudo apt install -y can-utils python3-can python3-zmq python3-numpy python3-yaml python3-serial python3-pexpect
+```
+
+采集程序使用 `--touch-visualizer` 打开矩阵触觉波形图和热力图时，还需要系统 Python 的 Qt 依赖：
+
+```bash
+sudo apt install -y python3-pyqt5 python3-pyqtgraph
 ```
 
 FFG 的 Python 依赖在 `ros2_ffg_ws/src/requirements.txt`。先检查现有环境；缺失时再安装：
@@ -625,21 +681,26 @@ system:
 ```bash
 conda activate gello_ffg_linkerhand
 cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
-python experiments/launch_camera_nodes.py
+python /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand/experiments/launch_camera_nodes.py
 ```
 
 两个子进程都应先预热成功，再绑定服务。正常日志类似：
 
 ```text
+[launch_camera_nodes] camera protocol v2: /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand/gello/zmq_core/camera_node.py
 Camera warmup passed for device 204222068556: rgb=(480, 640, 3), depth=(480, 640, 1)
 Camera Server Binding to tcp://127.0.0.1:5000, Camera: RealSenseCamera(...)
 Starting camera server on port 5000 for device 204222068556
+Camera background capture started: RealSenseCamera(device_id=204222068556)
 Camera warmup passed for device 239122070951: rgb=(480, 640, 3), depth=(480, 640, 1)
 Camera Server Binding to tcp://127.0.0.1:5001, Camera: RealSenseCamera(...)
 Starting camera server on port 5001 for device 239122070951
+Camera background capture started: RealSenseCamera(device_id=239122070951)
 ```
 
-两台相机的日志顺序可能互换。没有客户端请求时服务保持安静是正常现象；不应再周期性打印空闲 `Timeout in Camera Server`。若预热阶段报 `Frame didn't arrive within 5000`，按附录 C 的 RealSense 步骤处理，不能继续启动主控。
+两台相机的日志顺序可能互换。出现 `Camera background capture started` 后，即使没有客户端请求也会在后台持续取帧，但终端保持安静；不应再周期性打印空闲 `Timeout in Camera Server`。若预热或后台采集报 `Frame didn't arrive within 5000`，按附录 C 的 RealSense 步骤处理，不能继续启动主控。
+
+首行的路径和 `v2` 都必须与当前根目录一致。本轮功能先在实验副本 `/home/xiaohei/gello_ffg_linkerhand_visual` 中开发和实机验证，2026-08-05 再同步回当前 `/home/xiaohei/gello_ffg_linkerhand`；Conda 的 editable install 原本就指向当前 `gello_linkerhand/`，所以源码同步后无需重新安装，两边当前都支持 v2。此前报 `Can't parse 'dsize'`，是因为 5000/5001 上仍运行着同步前启动的旧服务，它把 Terminal 6 的新版协议字典误当成了 `cv2.resize()` 的 `dsize`。launcher 现会强制加载自身目录旁的 `gello` 并打印源码路径；切换项目根目录时仍须先停止 Terminal 6 和全部相机进程，再从同一根目录完整重启，不能继续复用更新前的驻留进程。
 
 ### Terminal 5：UR5 + O6 follower 服务
 
@@ -757,30 +818,95 @@ Start 🚀🚀🚀
 确认纯遥操后，直接使用当前默认的矩阵触觉 schema 采集：
 
 ```bash
-python experiments/run_teleop_linkerhand.py \
-  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
-  --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
-  --use-save-interface \
-  --repo-id local/ur5_linkerhand_matrix_touch_dataset \
-  --fps 30 \
-  --task-name "pick up the cube"
+  conda activate gello_ffg_linkerhand
+  cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
+
+  python experiments/run_teleop_linkerhand.py \
+    --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+    --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
+    --use-save-interface \
+    --touch-visualizer \
+    --repo-id local/ur5_linkerhand_matrix_touch_dataset \
+    --fps 30 \
+    --image-writer-threads 8 \
+    --task-name "pick up the cube"
 ```
+
+采集命令中的 `--touch-visualizer` 会让主控自动 source 当前仓库同级的 `ros2_hand_ws/install/setup.bash`，并打开默认选中右手 topic 的 `pressure_diagram` 窗口；窗口左侧是五指压力波形，右侧是五指 O6 `10×4` 矩阵热力图。它运行在独立、较低调度优先级的 ROS 2 子进程中，Conda 主进程仍不导入 `rclpy`；退出采集时窗口会一并关闭。这里刻意不启动整个 `gui_control`，因为其控制面板会持续发布关节命令，不适合与 FFG 遥操控制源并行运行。
+
+现场启动命令统一显式写出 `--touch-visualizer`，不依赖布尔参数的默认值。成功启动时，Terminal 6 会出现：
+
+```text
+[run_teleop] 启动右手矩阵触觉可视化 （只读 pressure_diagram）...
+[run_teleop] 触觉可视化已启动；该窗口不发布灵巧手控制命令。
+```
+
+无桌面会话、远程无 X/Wayland 转发或本次明确不需要窗口时，直接从采集命令中删除 `--touch-visualizer` 即可；可视化默认不会启动。
+
+`--image-writer-threads` 默认就是 `8`，现场命令显式写出是为了便于核对。它只改变两路临时 PNG 的写入调度，不改变数据 schema、图像内容、Episode 时间戳或最终视频，因此同一 `repo_id` 可以继续追加。`0` 表示退回同步写图，仅用于性能对照；两路 `640×480` 采集时不建议设置为 `0`。
+
+更新后的程序在启动时还会明确打印以下两行；没有看到时，应先确认当前终端确实运行的是 `/home/xiaohei/gello_ffg_linkerhand/gello_linkerhand` 中的代码：
+
+```text
+[run_teleop] wrist/base 后台相机缓存并行读取已启用；采集主控仅传输 RGB，重复轮询不重复传输图像。
+[LeRobot] ⚡ 两路图像异步写入已启用: 8 threads
+```
+
+相机后台仍会获取完整 RGB/depth frameset，以保持 RealSense 原有配置和旧诊断客户端兼容；正式采集客户端设置为 RGB-only，因此 depth 数组不会经过 ZMQ 序列化到主控，也不会进入 observation 或 LeRobot 数据集。缓存响应同时携带 color frame 的 `frame_number`、硬件时间戳和服务端序号，这些字段只用于运行时的新帧判断，不改变现有 LeRobot schema，所以可以继续使用原 `repo_id`。
+
+可视化启动失败不会绕过采集安全检查：程序仍必须收到 shape 为 `(5,10,4)` 的新鲜触觉才允许开始录制，失败原因会以 `[run_teleop] ⚠️ 触觉可视化启动失败` 打印。
 
 启动检查会同时等待：FFG 命令、O6 实际状态、O6 `matrix_touch` 触觉。只有收到五个 `10×4`、数值合法且新鲜的矩阵后才会开始；录制中断则丢弃当前未完成 Episode。若本次任务明确不记录触觉，才按附录 B 同时给 Terminal 5/6 传 `--no-touch` 并使用独立数据集名。
 
 采集与安全操作：
 
 - `S`：开始一个 Episode；
-- `Q`：保存当前 Episode、将其加入当前采集批次并回到待机；writer 仍保持打开，后续 Episode 会继续合并到当前批次文件；
-- `Esc`：若正在录制则先保存当前 Episode，然后统一 `finalize()` 整批数据并退出程序；
-- 正常 `Ctrl+C`：结束整批采集并执行同样的 `finalize()`；若正录到一半，当前未完成 Episode 会被丢弃，之前按 `Q` 完成的 Episode 会正常固化。
+- 按 `S` 后必须看到 `双相机新帧门控已启用`；wrist/base 任一帧号未更新时都只等待，不会把缓存旧图重复写入。缺少帧元数据时程序拒绝开始录制；
+- `Q`：停止当前 Episode，立即输出仅针对本条轨迹的采集诊断，但暂不编码、暂不写入数据集；
+- `K`：保留刚按 `Q` 停止的 Episode，执行编码并将其加入当前采集批次；writer 仍保持打开；
+- `D`：删除刚按 `Q` 停止、尚未提交的 Episode，只清理当前 buffer 和临时图片，不改变任何历史 Episode；
+- 等待 `K/D` 选择期间遥操继续运行，不能按 `S` 开始下一条；误按 `S` 只会提示先完成选择；
+- `Esc`：录制中或等待 `K/D` 时都会自动保留当前 Episode，然后统一 `finalize()` 整批数据并退出程序；
+- 正常 `Ctrl+C`：录制中断时丢弃未完成 Episode；如果已经按过 `Q`、正在等待 `K/D`，则自动保留该完整 Episode，再 `finalize()`；
 - GELLO 夹爪第一次完整按下：UR5 六关节立即保持当前位置，GELLO 主臂之后的移动不再带动 UR5；
 - 松开夹爪后再次按下：UR5 默认以每周期每关节最多 `0.015 rad` 回到 `[0, -1.57, 1.57, -1.57, -1.57, 0]`，再以同样的限幅平滑衔接 GELLO 当前姿态，最后恢复正常跟随；
 - `Space`：在跟随、暂停、回位、恢复衔接、录制或待机状态下都优先执行安全回位，并在到位后保持暂停；要继续跟随，再按一次 GELLO 夹爪。
 
-`Q` 只管数据，不会自动暂停 UR5。需要调整桌面时，正确顺序是：按 `Q` → 等“Episode 已加入当前采集批次” → 按一次 GELLO 夹爪并确认终端显示“已暂停” → 再进入工作区。恢复前建议先把 GELLO 主臂也摆到安全姿态附近，再按第二次夹爪；即使两者相差较大，代码也会限速衔接，但机械臂仍会真实运动。软件暂停/回位不能替代 UR 示教器急停和现场安全边界。
+每次按 `Q` 后会立即输出只针对当前 Episode 的真实墙钟诊断，然后等待 `K/D`，例如：
 
-`S/Q/Esc/Space` 由 Pygame 控制窗口接收，使用前要确认该窗口具有键盘焦点；GELLO 夹爪按钮不依赖窗口焦点。不能把 `Space` 当作硬件急停。
+```text
+[LeRobot] 📊 Episode 采集时序诊断
+  本回合状态: 待确认（K 保留 / D 删除）
+  目标帧率: 30 fps (周期 33.333 ms)
+  录制墙钟时长: 60.032 s
+  已采集帧数: 1801
+  有效墙钟帧率: 30.001 fps
+  错过采样点: 0 (0.000%)
+  最大调度延迟: 8.417 ms
+  最大相邻帧间隔: 40.126 ms
+  判断: ✅ 正常：未检测到被跳过的采样时间点。
+```
+
+```text
+可以采用下面的现场判断标准：
+  - 漏点率 <1%
+  - 有效帧率 ≥29.5 fps
+  - 最大相邻间隔 <50 ms
+  满足这三项即可保留。若出现漏点率超过 2%、最大间隔重新接近 66.7 ms，或者触觉接触瞬间明显卡顿，再删除重采。
+```
+判断时以“错过采样点”为直接证据：`0` 表示本回合没有跨过应采而未保存的时间点；大于 `0` 会明确输出异常，表示控制循环曾一次跨过多个 33.333 ms 截止点。录制至少 1 秒、没有漏点但有效墙钟帧率仍低于目标值的 98% 时也会提示注意。诊断只增加单调时钟读取和整数/浮点计数，不修改 observation、action、触觉、图像、LeRobot `timestamp` 或视频编码帧率；程序异常中断而丢弃本回合时也会输出诊断，但会明确标记“已丢弃”。
+
+诊断结果只描述刚刚按 `Q` 停止的这一条轨迹，不统计此前 Episode，也不会根据结果自动删除。看到结果后必须明确选择：`K` 保留，`D` 删除。为了避免对已合并的 Parquet/MP4 做危险的回滚，删除发生在 `save_episode()` 之前；因此 `D` 不会改变 Episode 编号、metadata 或历史视频。若在等待选择时直接按 `Esc`/`Ctrl+C`，程序采用防丢数据策略自动保留；确实不要该条轨迹时，应先按 `D`。
+
+若出现 `18.878 s / 368 帧 / 19.493 fps / 错过 196 点` 一类结果，含义不是诊断误报：这一段约有 `368 + 196 = 564` 个目标采样槽，主循环只来得及保存 368 帧。第一轮排查发现旧路径每个采样帧都在主线程同步压缩两张 PNG；本机用两张随机 `640×480` 图离线测得 `add_frame()` 平均约 `47.250 ms`，已经超过 `33.333 ms` 的整帧预算。改成 8 个后台写图线程并让两路相机请求并行后，实机已从约 19.5 fps 提升到 29.47～29.65 fps。
+
+随后带/不带 `--touch-visualizer` 的实测仍分别出现约 `1.154%` / `1.761%` 漏点，最大相邻间隔都约为 `66.9 ms`，证明剩余问题不是触觉窗口，而是请求驱动相机与录制同为 30 Hz、偶尔跨过一个相机周期。当前版本进一步改为相机后台持续采集、主控读取最新缓存、重复序号不重传图像、正式链路 RGB-only，并用双相机真实 `frame_number` 门控写入；终端计时也从每控制周期刷新降为 2 Hz。这些修改不会复制旧帧或虚报 30 fps。
+
+完整优化后已在相同两路相机和 30 fps 配置下实测三条 Episode：有效帧率稳定在 `29.752～29.795 fps`，单条漏点率 `0.549%～0.816%`，综合约 `0.64%`，最大相邻帧间隔 `42.417 ms`。这说明原来同步写图和请求驱动相机造成的严重漏帧已经消除。诊断仍以“错过采样点: 0”为理想状态，但现场不再把任意一个严格计数都等同于坏轨迹；漏点率 `<1%`、有效帧率 `≥29.5 fps` 且最大相邻间隔 `<50 ms` 时可正常保留。只有完整链路长期超过 `2%`、重新出现约 `66.7 ms` 间隔或持续达不到 29.5 fps，才继续排查负载或考虑降低 `--fps`；降低 fps 会改变数据集 schema，必须换新的 `repo_id`。
+
+`Q` 只管数据，不会自动暂停 UR5，等待 `K/D` 时遥操仍继续。若选择 `D` 可直接删除；若选择 `K`，建议先按一次 GELLO 夹爪并确认 UR5 已暂停，再按 `K` 编码保存，因为视频编码可能让主控制循环停顿数秒。保存完成后再调整桌面。恢复前建议先把 GELLO 主臂摆到安全姿态附近，再按第二次夹爪。软件暂停/回位不能替代 UR 示教器急停和现场安全边界。
+
+`S/Q/K/D/Esc/Space` 由 Pygame 控制窗口接收，使用前要确认该窗口具有键盘焦点；触觉可视化窗口只负责显示，点击它之后要重新点回 Pygame 窗口再按采集快捷键。GELLO 夹爪按钮不依赖窗口焦点。不能把 `Space` 当作硬件急停。
 
 Pygame 2.6.1 导入时产生的 `pkg_resources is deprecated` 是第三方弃用提示，与 UR5/GELLO 通信无关；键盘模块已只针对这一条 warning 做局部屏蔽，不会隐藏实际控制异常。
 
@@ -788,11 +914,11 @@ Pygame 2.6.1 导入时产生的 `pkg_resources is deprecated` 是第三方弃用
 
 - 已有至少一个完整 Episode：启动时本地加载并校验 fps、dtype、shape 和 names，然后从下一个 Episode 继续写；
 - 同一 `repo_id` 同时只允许一个采集进程持有写锁；若提示“正被另一个采集进程使用”，先关闭重复启动的主控，不要绕过锁；
-- 每次 `Q`：只执行 `save_episode()` 并保持 writer 打开；同一次程序运行中的多个 Episode 会继续写入当前 Parquet，并按 LeRobot v3 规则将同一相机的视频合并，达到容量阈值后才自动切换文件；
-- `Esc` 或正常 `Ctrl+C`：统一 `finalize()` 当前批次。正在录制时按 `Ctrl+C` 会丢弃当前未完成 Episode 的 buffer 和临时图片，但此前已按 `Q` 完成的 Episode 会随批次一起固化；
+- 每次 `Q`：停止采样并等待确认，不调用 `save_episode()`；按 `K` 后才保持 writer 打开并写入当前 Parquet/MP4，按 `D` 则删除当前未提交 buffer；
+- `Esc` 或正常 `Ctrl+C`：统一 `finalize()` 当前批次。正在录制时按 `Ctrl+C` 会丢弃未完成 Episode；已经按 `Q` 等待确认时退出则自动保留，确需删除必须先按 `D`；
 - 下一次以同一 `repo_id` 启动：继续使用原数据集文件夹和 metadata，从下一个 Episode 序号追加。LeRobot v3 会为这个新批次使用目录内的下一个物理 Parquet/MP4，这是防止覆盖旧批次，并不是创建新数据集；
 - 第一次启动尚未保存任何 Episode 就中断：下次仅在 metadata 同时明确为 `total_episodes=0`、`total_frames=0` 时，清理未完成缓存并在原 `repo_id` 的同一路径恢复；不会改名，也不会创建 `<dataset>.incomplete-*`；
-- 按 `Q` 后当前批次仍未 `finalize()`；不要在“编码视频中”或待机阶段强制断电、关终端或 `kill -9`。结束本批时应使用 `Esc` 或正常 `Ctrl+C`，并等终端出现“当前采集批次已 finalize”。
+- 按 `K` 后当前批次仍未 `finalize()`；不要在“编码视频中”或待机阶段强制断电、关终端或 `kill -9`。结束本批时应使用 `Esc` 或正常 `Ctrl+C`，并等终端出现“当前采集批次已 finalize”。
 
 ### C.2 推荐启动顺序
 
@@ -938,7 +1064,7 @@ features["observation.touch"] = {
 
 - 每帧是 200 个原始值，ZMQ 传输量远小于两路 RGB；
 - 现场矩阵合值 topic 曾实测约 58 Hz，正式采集时还应同时观察完整矩阵 topic 与 `/cb_right_hand_state` 的频率；
-- LeRobot 默认 30 fps；若完整矩阵实测无法持续达到 30 Hz，应降低 `--fps` 并换新 `repo_id`；
+- LeRobot 默认 30 fps、图像异步写入线程默认 8；相机后台持续抓帧，正式主控只传 RGB，且只有 wrist/base 真实帧号都前进才保存；先用按 `Q` 输出的诊断验证，若硬件本身仍持续无法达到 30 Hz，才降低 `--fps` 并换新 `repo_id`；
 - 不使用 `/cb_right_hand_matrix_touch_mass` 代替完整矩阵；
 - 传感器结构本身产生的固定补零可以原样保存，通信缺帧、`-1`、错 shape 不能用人工补零掩盖。
 
@@ -1260,7 +1386,7 @@ groups "$USER" | grep dialout
 
 - 终端提示 `0 Episode / 0 Frame`：新版会清理未完成缓存并在原目录、原 ID 原地恢复，不会再创建 `.incomplete-*`，不需要手工删除原目录；
 - 已有完整 Episode，且上批由新版通过 `Esc` 或正常 `Ctrl+C` 结束并打印“当前采集批次已 finalize”：应能直接在原目录追加；
-- 旧版本留下的 Parquet footer 损坏，或在新版按 `Q` 后尚未结束批次时被断电/`kill -9`：不要直接删除原目录。先完整备份数据集，再单独检查 `meta/info.json`、`meta/episodes`、`data` Parquet 和两路 MP4 的一致性；这类已落盘损坏不能靠猜测自动修复。
+- 旧版本留下的 Parquet footer 损坏，或在新版按 `K` 保存后、尚未结束批次时被断电/`kill -9`：不要直接删除原目录。先完整备份数据集，再单独检查 `meta/info.json`、`meta/episodes`、`data` Parquet 和两路 MP4 的一致性；这类已落盘损坏不能靠猜测自动修复。
 
 ### GELLO 自动选错串口
 
@@ -1279,7 +1405,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q gello experiments ros2_bridge
 ```
 
-2026-07-29 当前结果：Conda 下 `unittest discover` 共 27 项，26 项通过、1 项因 Conda 无 `rclpy` 按设计跳过；`compileall` 通过。测试覆盖 GELLO 六轴位置专用读取、强制六轴断链、可选夹爪掉包隔离、夹爪首帧恢复不误暂停、协议 v3、五指矩阵顺序与校验、ZMQ Wrapper、LeRobot `(5,10,4)` schema、同批两条 Episode 合并、关闭后同目录追加第三条 Episode、0 Episode 原目录恢复、同 ID 并发写入拒绝，以及 UR5 暂停/回位/平滑恢复状态机和默认限幅。
+2026-08-05 当前结果：Conda 下 `unittest discover` 共 47 项，46 项通过、1 项因 Conda 无 `rclpy` 按设计跳过；`compileall` 通过。测试覆盖 GELLO 六轴位置专用读取与断链、协议 v3、五指矩阵、ZMQ Wrapper、相机后台持续采集、v2 帧元数据、RGB-only、重复轮询轻量响应、旧相机协议兼容与错目录诊断、双相机并行读取和新帧门控、2 Hz 终端刷新、LeRobot schema、8 线程异步图像写入与安全关闭、同批合并与原目录续采、K/D、真实墙钟漏点诊断、触觉可视化隔离，以及 UR5 安全状态机。
 
 若只回归本轮新增功能：
 
@@ -1287,6 +1413,10 @@ python -m compileall -q gello experiments ros2_bridge
 python -m unittest discover -s tests -p 'test_dynamixel_disconnect.py' -v
 python -m unittest discover -s tests -p 'test_arm_safety.py' -v
 python -m unittest discover -s tests -p 'test_lerobot_append.py' -v
+python -m unittest discover -s tests -p 'test_lerobot_recording_diagnostics.py' -v
+python -m unittest discover -s tests -p 'test_camera_background_protocol.py' -v
+python -m unittest discover -s tests -p 'test_robot_env_parallel_cameras.py' -v
+python -m unittest discover -s tests -p 'test_touch_visualizer.py' -v
 ```
 
 ROS 2 系统 Python 下另有一项端到端桥接测试：它从 `std_msgs/msg/String` 发布完整矩阵 JSON，经 `ROS2HandBridge` 和 ZMQ 到 `LinkerHandRobot`，校验最终数值和 shape 与原始矩阵完全一致：
@@ -1341,49 +1471,41 @@ colcon build --symlink-install
 
 ## 附录 E：本次实采数据格式与真实帧示例
 
-本节对应 2026-07-29 代码验证采集的数据集：
+本节对应 2026-08-06 代码验证采集的数据集：
 
 ```text
-/home/xiaohei/.cache/huggingface/lerobot/local/ur5_linkerhand_matrix_touch_dataset1
+/home/xiaohei/.cache/huggingface/lerobot/local/ur5_linkerhand_matrix_touch_dataset
 ```
 
-以下内容来自对 `info.json`、全部 Parquet 和两路 MP4 的只读回读。该数据集仅用于验证采集代码与数据链路，不作为训练集。验收确认其采用正确的 LeRobot v3.0 格式，`robot_type=ur5_linkerhand_o6`，包含 5 个 Episode、3944 帧、1 个任务，采样率为 30 fps。当前任务文本为 `pick up the cube`。
+以下内容来自对 `info.json`、全部 Parquet 和两路 MP4 的只读回读。该数据集仅用于验证采集代码与数据链路，不作为训练集。验收确认其采用正确的 LeRobot v3.0 格式，`robot_type=ur5_linkerhand_o6`，包含 5 个 Episode、7452 帧、1 个任务，采样率为 30 fps。当前任务文本为 `pick up the cube`。
 
 本次格式与完整性检查结果：
 
-- 3944 行数据与 `info.json`、Episode metadata 完全一致，全局 `index=0..3943` 连续；
+- 7452 行数据与 `info.json`、Episode metadata 完全一致，全局 `index=0..7451` 连续；
 - 每个 Episode 的 `frame_index` 均从 0 连续递增，`timestamp=frame_index/30`；
 - state/action/touch 的 dtype、shape 和 names 均与采集代码 schema 一致；
 - 所有数值均为有限值，O6 state/action 与触觉值均在 0～255 范围内；
-- 8 个 MP4 均为 AV1、640×480、30 fps，可全量无错误解码，视频帧数与对应 Parquet 行数一致；
+- base/wrist 两个 MP4 均为 AV1、640×480、30 fps、7452 帧，可全量无错误解码，视频帧数与 Parquet 行数一致；
 - 使用 LeRobot `pyav` 后端可跨全部 Episode 边界正常回读 state、action、touch、base/wrist 图像和 task。
 
 ### E.1 磁盘目录结构
 
 ```text
-ur5_linkerhand_matrix_touch_dataset1/
+ur5_linkerhand_matrix_touch_dataset/
 ├── data/
-│   └── chunk-000/
-│       ├── file-000.parquet
-│       ├── file-001.parquet
-│       ├── file-002.parquet
-│       └── file-003.parquet
+│   └── chunk-000/file-000.parquet
 ├── meta/
-│   ├── episodes/chunk-000/
-│   │   ├── file-000.parquet
-│   │   ├── file-001.parquet
-│   │   ├── file-002.parquet
-│   │   └── file-003.parquet
+│   ├── episodes/chunk-000/file-000.parquet
 │   ├── info.json
 │   ├── stats.json
 │   └── tasks.parquet
 └── videos/
-    ├── observation.images.base/chunk-000/file-{000..003}.mp4
-    └── observation.images.wrist/chunk-000/file-{000..003}.mp4
+    ├── observation.images.base/chunk-000/file-000.mp4
+    └── observation.images.wrist/chunk-000/file-000.mp4
 ```
 
-- `data/...parquet` 保存 state、action、touch 和各类索引，共 3944 行；
-- `videos/...mp4` 分别保存 base 与 wrist 相机画面；每个 data file 都有对应的两路视频文件；
+- `data/...parquet` 保存 state、action、touch 和各类索引，共 7452 行、5 个 row group；
+- `videos/...mp4` 分别保存 base 与 wrist 相机画面，两路视频各有 7452 帧；
 - `meta/episodes/...parquet` 保存 Episode 长度、数据行范围、视频时间范围和分 Episode 统计；
 - `meta/tasks.parquet` 将 `task_index=0` 映射为 `pick up the cube`；
 - `meta/info.json` 声明完整 feature schema，`meta/stats.json` 保存全数据集统计量。
@@ -1392,13 +1514,13 @@ ur5_linkerhand_matrix_touch_dataset1/
 
 | Episode | 数据集全局索引 | Episode 内帧号 | 帧数 | 时长 | data/video file | MP4 时间范围 |
 |---:|---|---|---:|---:|---|---|
-| 0 | `0..588` | `0..588` | 589 | 19.633 s | `file-000` | `[0.000, 19.633)` |
-| 1 | `589..1442` | `0..853` | 854 | 28.467 s | `file-000` | `[19.633, 48.100)` |
-| 2 | `1443..2193` | `0..750` | 751 | 25.033 s | `file-001` | `[0.000, 25.033)` |
-| 3 | `2194..2940` | `0..746` | 747 | 24.900 s | `file-002` | `[0.000, 24.900)` |
-| 4 | `2941..3943` | `0..1002` | 1003 | 33.433 s | `file-003` | `[0.000, 33.433)` |
+| 0 | `0..1149` | `0..1149` | 1150 | 38.333 s | `file-000` | `[0.000, 38.333)` |
+| 1 | `1150..2857` | `0..1707` | 1708 | 56.933 s | `file-000` | `[38.333, 95.267)` |
+| 2 | `2858..4296` | `0..1438` | 1439 | 47.967 s | `file-000` | `[95.267, 143.233)` |
+| 3 | `4297..6215` | `0..1918` | 1919 | 63.967 s | `file-000` | `[143.233, 207.200)` |
+| 4 | `6216..7451` | `0..1235` | 1236 | 41.200 s | `file-000` | `[207.200, 248.400)` |
 
-`file-000` 同时容纳 Episode 0 和 1，并通过连续的视频时间区间区分；这是 LeRobot 正常的文件打包方式，不要求一个 Episode 独占一个文件。
+`file-000` 同时容纳 5 个 Episode，并通过连续的数据索引和视频时间区间区分；这是 LeRobot 正常的文件打包方式，不要求一个 Episode 独占一个文件。
 
 ### E.2 单帧逻辑数据格式
 
@@ -1439,57 +1561,79 @@ axis 2 / column: 0..3
 
 ### E.3 一条真实数据示例
 
-下例来自数据集全局 `index=1970`，即 Episode 2 的 `frame_index=527`。该帧同时记录到拇指和食指触觉，便于展示三维触觉 tensor。state/action 小数仅为文档显示而保留 6 位；触觉矩阵值、索引和任务均来自该真实帧，没有人为填充值。
+下例来自数据集全局 `index=6573`，即 Episode 4 的 `frame_index=357`。该帧五根手指均记录到非零触觉，便于完整展示三维触觉 tensor。state/action 小数仅为文档显示而保留 6 位；触觉矩阵值、索引和任务均来自该真实帧，没有人为填充值。
 
 ```json
 {
-  "index": 1970,
-  "episode_index": 2,
-  "frame_index": 527,
-  "timestamp": 17.566668,
+  "index": 6573,
+  "episode_index": 4,
+  "frame_index": 357,
+  "timestamp": 11.9,
   "task_index": 0,
   "task": "pick up the cube",
   "observation.state": [
-    0.079999, -1.235720, 1.958853, -3.000472, -1.561863, 1.277068,
-    86.0, 66.0, 116.0, 58.0, 70.0, 48.0
+    -0.434328, -1.235636, 1.943496, -2.703851, -1.341911, 1.148029,
+    99.0, 48.0, 172.0, 158.0, 132.0, 134.0
   ],
   "action": [
-    0.079767, -1.296121, 2.000295, -2.985204, -1.561592, 1.276272,
-    82.0, 66.0, 112.0, 56.0, 70.0, 48.0
+    -0.437185, -1.239457, 1.932816, -2.693670, -1.333029, 1.147418,
+    98.0, 48.0, 166.0, 151.0, 124.0, 127.0
   ],
   "observation.touch": {
     "shape": [5, 10, 4],
     "finger_order": ["thumb", "index", "middle", "ring", "little"],
     "thumb": [
-      [0, 0,  0, 0],
-      [0, 0, 76, 0],
-      [0, 0,  0, 0],
-      [0, 0,  0, 0],
-      [0, 0, 22, 0],
-      [0, 0,  0, 0],
-      [0, 0,  0, 0],
-      [0, 0, 40, 0],
-      [0, 0,  0, 0],
+      [0,  0,   0,   0],
+      [0, 49,  77,  26],
+      [0, 75,  36,   0],
+      [0,100,  81,  65],
+      [0,110, 110, 121],
+      [0, 36, 104,   0],
+      [0, 64,  34,   0],
+      [0,  0,  25,   0],
+      [0,  0,  31,   0],
       [0, 0,  0, 0]
     ],
     "index": [
-      [0,  0, 173, 168],
-      [0, 50, 138, 158],
-      [0,  0,  52,   0],
-      [0,  0,   0,   0],
-      [0,  0,   0,   0],
-      [0,  0,   0,   0],
-      [0,  0,   0,   0],
-      [0,  0,   0,   0],
+      [0,  0,   0,  0],
+      [0,  0,  70,  0],
+      [0,109, 103,  0],
+      [0,102,  84, 89],
+      [0, 61,  60,  0],
+      [0, 81,   0,  0],
+      [0,  9,  71,  0],
+      [0,  0,  46,  0],
       [0,  0,   0,   0],
       [0,  0,   0,   0]
     ],
-    "middle": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
-    "ring":   [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+    "middle": [
+      [0, 0,  0,  0],
+      [0, 0, 92, 72],
+      [0, 0,  0,  1],
+      [0, 0, 22,  7],
+      [0, 0, 44, 15],
+      [0, 0, 37, 12],
+      [0, 0, 21,  6],
+      [0, 0, 61, 21],
+      [0, 0,  0,  0],
+      [0, 0,  0,  0]
+    ],
+    "ring": [
+      [0,  0,   0,  20],
+      [0,  0,  74, 146],
+      [0,  0, 115, 113],
+      [0,  0,  87,   0],
+      [0, 70,  49,   0],
+      [0, 71,  59,   0],
+      [0,  0,   0,   0],
+      [0,  0,  30,   0],
+      [0,  0,   0,   0],
+      [0,  0,   0,   0]
+    ],
     "little": [
-      [0, 0, 0, 0],
-      [0, 0, 0, 0],
-      [0, 0, 0, 0],
+      [0, 0,  0, 0],
+      [0, 0, 67, 0],
+      [0, 0, 30, 0],
       [0, 0, 0, 0],
       [0, 0, 0, 0],
       [0, 0, 0, 0],
@@ -1500,13 +1644,13 @@ axis 2 / column: 0..3
     ]
   },
   "video_lookup": {
-    "observation.images.base": "videos/observation.images.base/chunk-000/file-001.mp4 @ 17.566668 s",
-    "observation.images.wrist": "videos/observation.images.wrist/chunk-000/file-001.mp4 @ 17.566668 s"
+    "observation.images.base": "videos/observation.images.base/chunk-000/file-000.mp4 @ 219.1 s",
+    "observation.images.wrist": "videos/observation.images.wrist/chunk-000/file-000.mp4 @ 219.1 s"
   }
 }
 ```
 
-上面的 `observation.touch` 为便于阅读而按五指名称展开；Parquet 中实际保存的是 shape 为 `(5,10,4)` 的三维张量，而不是带 `thumb/index/...` 键的 JSON object。该真实帧有 9 个非零触觉单元，触觉合值为 877，最大单元值为 173。拇指与食指出现非零值，其余手指为 0 只描述该帧的实际接触位置和力度，不代表格式缺失或链路故障。
+上面的 `observation.touch` 为便于阅读而按五指名称展开；Parquet 中实际保存的是 shape 为 `(5,10,4)` 的三维张量，而不是带 `thumb/index/...` 键的 JSON object。该真实帧五根手指均有响应，共有 55 个非零触觉单元，触觉合值为 3371，最大单元值为 146。
 
 ### E.4 推荐回读方式
 
@@ -1516,11 +1660,11 @@ axis 2 / column: 0..3
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 dataset = LeRobotDataset(
-    "local/ur5_linkerhand_matrix_touch_dataset1",
+    "local/ur5_linkerhand_matrix_touch_dataset",
     video_backend="pyav",
 )
 
-sample = dataset[1970]
+sample = dataset[6573]
 print(sample["observation.state"].shape)        # torch.Size([12])
 print(sample["action"].shape)                   # torch.Size([12])
 print(sample["observation.touch"].shape)        # torch.Size([5, 10, 4])

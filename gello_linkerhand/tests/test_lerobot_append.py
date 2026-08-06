@@ -46,6 +46,11 @@ class LeRobotAppendTest(unittest.TestCase):
             action,
             keyboard_state="normal",
         )
+        interface.update(
+            self._observation(),
+            action,
+            keyboard_state="keep_episode",
+        )
 
     def test_batch_merge_and_restart_append_in_same_directory(self) -> None:
         action = np.r_[
@@ -62,6 +67,8 @@ class LeRobotAppendTest(unittest.TestCase):
                 dataset_root=root,
             )
             try:
+                self.assertIsNotNone(interface.dataset.image_writer)
+                self.assertEqual(interface.dataset.image_writer.num_threads, 8)
                 self._record_one_episode(interface, action)
                 self._record_one_episode(interface, action)
                 self.assertEqual(interface.dataset.num_episodes, 2)
@@ -79,6 +86,7 @@ class LeRobotAppendTest(unittest.TestCase):
                     "quit",
                 )
                 self.assertTrue(interface._closed)
+                self.assertIsNone(interface.dataset.image_writer)
             finally:
                 interface.close()
 
@@ -212,6 +220,11 @@ class LeRobotAppendTest(unittest.TestCase):
                     action,
                     keyboard_state="normal",
                 )
+                resumed.update(
+                    self._observation(),
+                    action,
+                    keyboard_state="keep_episode",
+                )
             finally:
                 resumed.close()
 
@@ -242,6 +255,53 @@ class LeRobotAppendTest(unittest.TestCase):
                     )
             finally:
                 first.close()
+
+    def test_delete_pending_episode_preserves_completed_history(self) -> None:
+        action = np.r_[
+            np.zeros(6, dtype=np.float32),
+            np.full(6, 128, dtype=np.float32),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "dataset"
+            interface = LeRobotSaveInterface(
+                repo_id="local/delete_pending_test",
+                kb_interface=_FakeKeyboard(),
+                dataset_root=root,
+            )
+            try:
+                self._record_one_episode(interface, action)
+                self.assertEqual(interface.dataset.num_episodes, 1)
+
+                interface.update(
+                    self._observation(),
+                    action,
+                    keyboard_state="start",
+                )
+                interface.update(
+                    self._observation(),
+                    action,
+                    keyboard_state="normal",
+                )
+                self.assertTrue(interface._episode_pending_decision)
+                self.assertEqual(interface.dataset.episode_buffer["size"], 1)
+
+                interface.update(
+                    self._observation(),
+                    action,
+                    keyboard_state="delete_episode",
+                )
+                self.assertFalse(interface._episode_pending_decision)
+                self.assertEqual(interface.dataset.episode_buffer["size"], 0)
+                self.assertEqual(interface.dataset.num_episodes, 1)
+            finally:
+                interface.close()
+
+            reloaded = LeRobotDataset(
+                "local/delete_pending_test",
+                root=root,
+            )
+            self.assertEqual(reloaded.num_episodes, 1)
+            self.assertEqual(reloaded.num_frames, 1)
 
 
 if __name__ == "__main__":

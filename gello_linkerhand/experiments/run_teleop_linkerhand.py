@@ -38,6 +38,10 @@ from gello.agents.ffg_glove_agent import (
 )
 from gello.env import RobotEnv
 from gello.hand_io import DEFAULT_BRIDGE_HOST, DEFAULT_GLOVE_PORT, O6_SAFE_OPEN
+from gello.utils.touch_visualizer import (
+    TouchVisualizerProcess,
+    resolve_ros2_hand_setup,
+)
 from gello.utils.arm_safety import DEFAULT_ARM_MAX_STEP_RAD
 from gello.zmq_core.robot_node import ZMQClientRobot
 from gello.zmq_core.camera_node import ZMQClientCamera
@@ -71,8 +75,14 @@ class Args:
     use_save_interface: bool = False
     repo_id: str = "local/ur5_linkerhand_matrix_touch_dataset"
     fps: int = 30
+    # 两路相机各 4 个线程，避免 PNG 压缩/写盘阻塞采集主循环；0 为同步写入
+    image_writer_threads: int = 8
     task_name: str = "UR5 + LinkerHand O6 Teleoperation Task"
     no_touch: bool = False  # 关闭 (5,10,4) 矩阵触觉采集
+    # 默认关闭；仅显式传 --touch-visualizer 且真实采集触觉时启动
+    touch_visualizer: bool = False
+    # 默认自动寻找同级 ros2_hand_ws/install/setup.bash
+    touch_visualizer_setup: Optional[str] = None
 
     # UR5 安全回位：每个 100 Hz 控制周期的单关节最大目标变化
     arm_reset_max_step_rad: float = DEFAULT_ARM_MAX_STEP_RAD
@@ -84,6 +94,8 @@ class Args:
             self.start_joints = np.array(self.start_joints)
         if self.arm_reset_max_step_rad <= 0:
             raise ValueError("--arm-reset-max-step-rad 必须大于 0")
+        if self.image_writer_threads < 0:
+            raise ValueError("--image-writer-threads 不能小于 0")
 
 
 def _build_arm_agent(args: Args):
@@ -233,6 +245,7 @@ def _move_arm_to_start(
 def main(args: Args):
     keyboard_interface = None
     save_interface = None
+    touch_visualizer = None
 
     # follower（UR5+O6）与相机客户端
     if args.mock:
@@ -242,12 +255,27 @@ def main(args: Args):
         camera_clients = {}
     else:
         camera_clients = {
-            "wrist": ZMQClientCamera(port=args.wrist_camera_port, host=args.hostname),
-            "base": ZMQClientCamera(port=args.base_camera_port, host=args.hostname),
+            "wrist": ZMQClientCamera(
+                port=args.wrist_camera_port,
+                host=args.hostname,
+                include_depth=False,
+                wait_for_new_frame=False,
+            ),
+            "base": ZMQClientCamera(
+                port=args.base_camera_port,
+                host=args.hostname,
+                include_depth=False,
+                wait_for_new_frame=False,
+            ),
         }
         robot_client = ZMQClientRobot(port=args.robot_port, host=args.hostname)
 
     env = RobotEnv(robot_client, control_rate_hz=args.hz, camera_dict=camera_clients)
+    if camera_clients:
+        print(
+            "[run_teleop] wrist/base 后台相机缓存并行读取已启用；"
+            "采集主控仅传输 RGB，重复轮询不重复传输图像。"
+        )
 
     arm_agent = _build_arm_agent(args)
     hand_agent = (
@@ -258,6 +286,36 @@ def main(args: Args):
     agent = CombinedArmHandAgent(arm_agent, hand_agent)
 
     try:
+        if (
+            args.use_save_interface
+            and not args.no_touch
+            and args.touch_visualizer
+            and not args.mock
+        ):
+            try:
+                visualizer_setup = resolve_ros2_hand_setup(
+                    args.touch_visualizer_setup
+                )
+                touch_visualizer = TouchVisualizerProcess(
+                    setup_path=visualizer_setup,
+                    hand_type="right",
+                )
+                print(
+                    "[run_teleop] 启动右手矩阵触觉可视化 "
+                    "（只读 pressure_diagram）..."
+                )
+                touch_visualizer.start()
+                print(
+                    "[run_teleop] 触觉可视化已启动；"
+                    "该窗口不发布灵巧手控制命令。"
+                )
+            except Exception as exc:
+                touch_visualizer = None
+                print(
+                    "[run_teleop] ⚠️ 触觉可视化启动失败，"
+                    f"采集/遥操主流程继续运行: {exc}"
+                )
+
         if not args.mock:
             ready = _wait_for_ros2_inputs(
                 env,
@@ -309,6 +367,8 @@ def main(args: Args):
                 task_name=args.task_name,
                 collect_touch=not args.no_touch,
                 kb_interface=keyboard_interface,
+                image_writer_threads=args.image_writer_threads,
+                require_camera_frame_metadata=True,
             )
 
         from gello.utils.control_utils import run_control_loop
@@ -328,18 +388,23 @@ def main(args: Args):
         print(f"\n[run_teleop] ❌ 遥操已安全停止: {exc}")
         raise
     finally:
-        if save_interface is not None:
-            save_interface.close()
-        if keyboard_interface is not None:
-            keyboard_interface.close()
-        agent.close()
-        close_robot = getattr(robot_client, "close", None)
-        if close_robot is not None:
-            close_robot()
-        for camera in camera_clients.values():
-            close_camera = getattr(camera, "close", None)
-            if close_camera is not None:
-                close_camera()
+        try:
+            if save_interface is not None:
+                save_interface.close()
+            if keyboard_interface is not None:
+                keyboard_interface.close()
+            agent.close()
+            env.close()
+            close_robot = getattr(robot_client, "close", None)
+            if close_robot is not None:
+                close_robot()
+            for camera in camera_clients.values():
+                close_camera = getattr(camera, "close", None)
+                if close_camera is not None:
+                    close_camera()
+        finally:
+            if touch_visualizer is not None:
+                touch_visualizer.close()
 
 
 if __name__ == "__main__":

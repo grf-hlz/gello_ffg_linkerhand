@@ -13,13 +13,20 @@ from PyQt5 import QtWidgets, QtCore, QtGui
 import pyqtgraph as pg
 
 pg.setConfigOption('imageAxisOrder', 'row-major')
-pg.setConfigOption('useOpenGL', False)  
+pg.setConfigOption('useOpenGL', False)
+
+DEFAULT_MATRIX_SHAPE = (10, 4)
 
 class PressureDiagram(Node, QtWidgets.QMainWindow):
     def __init__(self):
         # 先调用 Node 的 __init__，避免 super() 歧义
         Node.__init__(self, 'pressure_diagram')
         QtWidgets.QMainWindow.__init__(self)
+
+        self.declare_parameter('hand_type', 'right')
+        self.hand_type = str(self.get_parameter('hand_type').value).lower()
+        if self.hand_type not in {'left', 'right'}:
+            raise ValueError("hand_type 必须是 left 或 right")
 
         # 键名与ROS数据一致
         self.fingers_matrix = ['thumb_matrix', 'index_matrix', 'middle_matrix', 'ring_matrix', 'little_matrix']
@@ -37,9 +44,13 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
         self.wave_data = {f: np.zeros(100) for f in self.fingers_mass}
         self.current_wave_values = {f: 0.0 for f in self.fingers_mass}
 
-        # 热力图数据 - 12行×6列 (高大于宽)
-        self.matrix_data = {f: np.zeros((12, 6)) for f in self.fingers_matrix}
-        self.matrix_shapes = {f: (12, 6) for f in self.fingers_matrix}  # (rows, cols)
+        # 当前 O6 是 10×4；收到数据后仍按消息中的实际二维 shape 动态显示。
+        self.matrix_data = {
+            f: np.zeros(DEFAULT_MATRIX_SHAPE) for f in self.fingers_matrix
+        }
+        self.matrix_shapes = {
+            f: DEFAULT_MATRIX_SHAPE for f in self.fingers_matrix
+        }
         self.data_received = {f: False for f in self.fingers_matrix}
 
         self.wave_sub = None
@@ -52,7 +63,8 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
         qos_profile = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
-            depth=100
+            # 可视化只关心最新值，避免窗口短暂停顿后追赶大量旧帧。
+            depth=5
         )
         self.qos_profile = qos_profile
 
@@ -60,7 +72,9 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
         self.setup_ros()
 
     def init_ui(self):
-        self.setWindowTitle("Robotic Hand Sensor Fusion Interface")
+        self.setWindowTitle(
+            f"LinkerHand {self.hand_type.upper()} Matrix Touch"
+        )
         self.resize(1600, 900)
         self.setStyleSheet("background-color: #0f172a;")
         
@@ -106,6 +120,9 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
             "/cb_left_hand_matrix_touch_mass",
             "/cb_right_hand_matrix_touch_mass"
         ])
+        self.wave_combo.setCurrentText(
+            f"/cb_{self.hand_type}_hand_matrix_touch_mass"
+        )
         self.wave_combo.setStyleSheet("""
             QComboBox { color: white; background-color: #334155; border: 1px solid #475569; border-radius: 4px; padding: 4px 8px; min-width: 260px; }
             QComboBox QAbstractItemView { background-color: #1e293b; color: white; selection-background-color: #3b82f6; }
@@ -164,8 +181,13 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
         heat_layout = QtWidgets.QHBoxLayout(heat_ctrl)
         heat_layout.setContentsMargins(12, 6, 12, 6)
         
-        title = QtWidgets.QLabel("PRESSURE MATRIX (12×6)")
-        title.setStyleSheet("color: #f43f5e; font-weight: bold; font-size: 13px;")
+        self.heat_title = QtWidgets.QLabel(
+            "PRESSURE MATRIX "
+            f"({DEFAULT_MATRIX_SHAPE[0]}×{DEFAULT_MATRIX_SHAPE[1]})"
+        )
+        self.heat_title.setStyleSheet(
+            "color: #f43f5e; font-weight: bold; font-size: 13px;"
+        )
         
         # 单位标签
         unit_label = QtWidgets.QLabel("Max Value (g)")
@@ -178,13 +200,16 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
             "/cb_left_hand_matrix_touch",
             "/cb_right_hand_matrix_touch"
         ])
+        self.matrix_combo.setCurrentText(
+            f"/cb_{self.hand_type}_hand_matrix_touch"
+        )
         self.matrix_combo.setStyleSheet("""
             QComboBox { color: white; background-color: #334155; border: 1px solid #475569; border-radius: 4px; padding: 4px 8px; min-width: 260px; }
             QComboBox QAbstractItemView { background-color: #1e293b; color: white; selection-background-color: #f43f5e; }
         """)
         self.matrix_combo.currentTextChanged.connect(self.switch_matrix_topic)
         
-        heat_layout.addWidget(title)
+        heat_layout.addWidget(self.heat_title)
         heat_layout.addWidget(self.matrix_combo)
         heat_layout.addStretch()
         layout.addWidget(heat_ctrl)
@@ -218,11 +243,14 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
             name_label.setStyleSheet(f"color: {color_hex}; font-weight: bold; font-size: 12px;")
             vbox.addWidget(name_label)
             
-            # 固定比例显示 12×6 (高:宽 = 2:1)
+            # 初始按 O6 10×4 比例显示，收到消息后动态更新比例。
             view = pg.PlotWidget()
             view.setMenuEnabled(False)
             view.setMouseEnabled(x=False, y=False)
-            view.setAspectLocked(True, ratio=6/12)  # X:Y = 1:2
+            view.setAspectLocked(
+                True,
+                ratio=DEFAULT_MATRIX_SHAPE[1] / DEFAULT_MATRIX_SHAPE[0],
+            )
             view.setMaximumSize(240, 280)
             view.setMinimumSize(120, 160)
             view.setBackground('#0f172a')
@@ -231,7 +259,7 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
             
             img = pg.ImageItem()
             img.setLookupTable(self.colormap.getLookupTable())
-            img.setImage(np.zeros((12, 6)), levels=[0, 100])
+            img.setImage(np.zeros(DEFAULT_MATRIX_SHAPE), levels=[0, 100])
             view.addItem(img)
             
             peak_text = pg.TextItem(text="", color=(255,255,255), anchor=(0.5, 0.5))
@@ -274,8 +302,8 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
 
     def setup_ros(self):
         self.get_logger().info("Setting up ROS...")
-        self.subscribe_waveform("/cb_left_hand_matrix_touch_mass")
-        self.subscribe_matrix("/cb_left_hand_matrix_touch")
+        self.subscribe_waveform(self.wave_combo.currentText())
+        self.subscribe_matrix(self.matrix_combo.currentText())
 
     def subscribe_waveform(self, topic):
         if self.wave_sub:
@@ -298,8 +326,8 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
     def switch_matrix_topic(self, topic):
         self.subscribe_matrix(topic)
         for f in self.fingers_matrix:
-            self.matrix_data[f] = np.zeros((12, 6))
-            self.matrix_shapes[f] = (12, 6)
+            self.matrix_data[f] = np.zeros(DEFAULT_MATRIX_SHAPE)
+            self.matrix_shapes[f] = DEFAULT_MATRIX_SHAPE
             self.data_received[f] = False
 
     def wave_callback(self, msg):
@@ -312,7 +340,7 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
             pass
 
     def matrix_callback(self, msg):
-        """处理 12×6 矩阵数据"""
+        """处理每个手指的二维矩阵数据。"""
         try:
             data = json.loads(msg.data)
 
@@ -322,11 +350,17 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
 
                 arr = np.array(data[finger], dtype=np.float32)
 
-                if arr.ndim == 2:
+                if arr.ndim == 2 and all(arr.shape):
                     rows, cols = arr.shape
                     self.data_received[finger] = True
                     self.matrix_data[finger] = arr
                     self.matrix_shapes[finger] = (rows, cols)
+                    self.heat_title.setText(
+                        f"PRESSURE MATRIX ({rows}×{cols})"
+                    )
+                    self.matrix_plots[finger].setAspectLocked(
+                        True, ratio=cols / rows
+                    )
 
                     # ROS2 节流日志
                     current_time = self.get_clock().now()
@@ -352,7 +386,7 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
         # 更新热力图 - 修复翻转问题
         for finger in self.fingers_matrix:
             data = self.matrix_data[finger]
-            rows, cols = self.matrix_shapes[finger]  # 12×6
+            rows, cols = self.matrix_shapes[finger]
             
             if not self.data_received[finger]:
                 continue
@@ -371,7 +405,7 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
             # **关键修复**: 垂直翻转，使第0行(ROS数据第1行)显示在顶部
             display_data_flipped = np.flipud(display_data)
             
-            # 显示翻转后的数据 (12×6)
+            # 显示翻转后的矩阵数据
             img.setImage(display_data_flipped, autoLevels=False, levels=[0, 1])
             
             # 设置视图范围
@@ -393,8 +427,10 @@ class PressureDiagram(Node, QtWidgets.QMainWindow):
                 peak_text.setText("0")
 
 def signal_handler(sig, frame):
-    QtWidgets.QApplication.quit()
-    sys.exit(0)
+    del sig, frame
+    app = QtWidgets.QApplication.instance()
+    if app is not None:
+        app.quit()
 
 def main(args=None):
     rclpy.init(args=args)
@@ -413,9 +449,14 @@ def main(args=None):
 
     ros_timer = QtCore.QTimer()
     ros_timer.timeout.connect(ros_spin)
-    ros_timer.start(1)  # ~1000Hz
+    # 两个触觉 topic 合计约百 Hz；200 Hz spin 足够且比 1 kHz 空轮询省 CPU。
+    ros_timer.start(5)
 
-    sys.exit(app.exec_())
+    exit_code = app.exec_()
+    gui.destroy_node()
+    if rclpy.ok():
+        rclpy.shutdown()
+    sys.exit(exit_code)
 
 if __name__ == '__main__':
     main()

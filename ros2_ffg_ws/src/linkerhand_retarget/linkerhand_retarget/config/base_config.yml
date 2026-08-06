@@ -10,7 +10,7 @@ humanset:
   bodyfile: body_unity_pose
   targethandfile: human_hand_info
 linkereg:
-  password: ""
+  password: ''
   port: null
 mujoco:
   enabled: false

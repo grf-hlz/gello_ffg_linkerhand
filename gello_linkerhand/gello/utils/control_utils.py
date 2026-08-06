@@ -16,6 +16,8 @@ from gello.env import RobotEnv
 from gello.hand_io import O6_JOINT_NAMES, O6_NUM_DOFS, TOUCH_NAMES, TOUCH_SHAPE
 
 DEFAULT_MAX_JOINT_DELTA = 1.0
+DEFAULT_LEROBOT_IMAGE_WRITER_THREADS = 8
+DEFAULT_TIMING_PRINT_HZ = 2.0
 
 
 def move_to_start_position(
@@ -140,6 +142,10 @@ class SaveInterface:
                 save_frame(self.save_path, dt, obs, action)
         elif state == "normal":
             self.save_path = None
+        elif state in ("keep_episode", "delete_episode"):
+            # These states belong to LeRobot's post-Episode review flow.
+            # The legacy frame-directory recorder has nothing to confirm.
+            pass
         elif state == "quit":
             print("\nExiting.")
             return "quit"
@@ -176,6 +182,7 @@ HAND_JOINT_NAMES = list(O6_JOINT_NAMES)
 STATE_NAMES = ARM_JOINT_NAMES + HAND_JOINT_NAMES
 STATE_DIM = len(STATE_NAMES)
 IMAGE_SHAPE = (480, 640, 3)
+RECORDING_CAMERA_NAMES = ("wrist", "base")
 
 
 def build_lerobot_features(collect_touch: bool = True) -> Dict[str, Dict[str, Any]]:
@@ -232,12 +239,16 @@ class LeRobotSaveInterface:
         collect_touch: bool = True,
         kb_interface: Optional[Any] = None,
         dataset_root: Optional[Path] = None,
+        image_writer_threads: int = DEFAULT_LEROBOT_IMAGE_WRITER_THREADS,
+        require_camera_frame_metadata: bool = False,
     ):
         from gello.data_utils.keyboard_interface import KBReset
         from lerobot.datasets.lerobot_dataset import HF_LEROBOT_HOME, LeRobotDataset
 
         if fps <= 0:
             raise ValueError("LeRobot fps 必须大于 0")
+        if image_writer_threads < 0:
+            raise ValueError("LeRobot 图像写入线程数不能小于 0")
 
         self._owns_keyboard = kb_interface is None
         self.kb_interface = KBReset() if kb_interface is None else kb_interface
@@ -246,10 +257,14 @@ class LeRobotSaveInterface:
         self.collect_touch = collect_touch
         self.fps = int(fps)
         self.repo_id = repo_id
+        self.image_writer_threads = int(image_writer_threads)
+        self.require_camera_frame_metadata = bool(require_camera_frame_metadata)
         self._dataset_class = LeRobotDataset
         self._closed = False
         self._frame_period = 1.0 / self.fps
         self._next_frame_monotonic: Optional[float] = None
+        self._episode_pending_decision = False
+        self._reset_recording_diagnostics()
 
         # 只定义业务字段。timestamp / frame_index / episode_index / task_index
         # 属于 LeRobot 的 DEFAULT_FEATURES，由框架自动管理，不需要也不能在此覆盖。
@@ -290,13 +305,31 @@ class LeRobotSaveInterface:
                     close_keyboard()
             raise
 
+        if self.image_writer_threads > 0:
+            print(
+                "[LeRobot] ⚡ 两路图像异步写入已启用: "
+                f"{self.image_writer_threads} threads"
+            )
+        else:
+            print(
+                "[LeRobot] ⚠️ 当前为同步图像写入模式；"
+                "两路 640×480 相机可能阻塞 30 fps 采集。"
+            )
         print(
             "操作指南: \n"
             "  按 [S] 键开始录制一个 Episode\n"
-            "  按 [Q] 键停止录制（回到待机）\n"
+            "  按 [Q] 键停止录制并查看当前 Episode 诊断\n"
+            "  诊断后按 [K] 保留并保存，按 [D] 删除当前 Episode\n"
             "  按 [Space] 键让 UR5 回安全姿态并保持暂停\n"
-            "  按 [Esc] 键退出程序（若正在录制则先自动保存）"
+            "  按 [Esc] 键退出程序（录制中或待确认时自动保留）"
         )
+        enable_episode_review = getattr(
+            self.kb_interface,
+            "enable_episode_review",
+            None,
+        )
+        if callable(enable_episode_review):
+            enable_episode_review()
 
     def _acquire_dataset_lock(self) -> None:
         """Prevent two recorder processes from mutating one repo_id."""
@@ -361,6 +394,7 @@ class LeRobotSaveInterface:
             fps=self.fps,
             features=self.expected_features,
             robot_type="ur5_linkerhand_o6",
+            image_writer_threads=self.image_writer_threads,
         )
 
     def _open_existing_dataset(self) -> None:
@@ -377,6 +411,11 @@ class LeRobotSaveInterface:
         # mixed into the next attempt with the same episode index.
         self.dataset.episode_buffer = self.dataset.create_episode_buffer()
         self.dataset.clear_episode_buffer(delete_images=True)
+        if self.image_writer_threads > 0:
+            self.dataset.start_image_writer(
+                num_processes=0,
+                num_threads=self.image_writer_threads,
+            )
 
     def _save_current_episode(self) -> int:
         """Save one episode into the currently open LeRobot v3 batch."""
@@ -507,14 +546,195 @@ class LeRobotSaveInterface:
             return False, "O6 matrix_touch 触觉"
         return True, ""
 
+    @staticmethod
+    def _camera_frame_identity(
+        obs: Dict[str, Any],
+    ) -> Optional[tuple[int, ...]]:
+        """Return both source frame numbers, or None for a legacy camera path."""
+
+        keys = [f"{name}_frame_number" for name in RECORDING_CAMERA_NAMES]
+        present = [key in obs for key in keys]
+        if not any(present):
+            return None
+        if not all(present):
+            missing = [key for key, exists in zip(keys, present) if not exists]
+            raise ValueError(f"相机帧元数据不完整，缺少 {missing}")
+
+        frame_numbers = []
+        for key in keys:
+            value = np.asarray(obs[key]).reshape(-1)
+            if value.size != 1 or not np.isfinite(value[0]):
+                raise ValueError(f"{key} 必须是有限标量")
+            frame_number = int(value[0])
+            if float(value[0]) != float(frame_number) or frame_number < 0:
+                raise ValueError(f"{key} 必须是非负整数，收到 {value[0]}")
+            frame_numbers.append(frame_number)
+
+        for name in RECORDING_CAMERA_NAMES:
+            timestamp_key = f"{name}_hardware_timestamp_ms"
+            if timestamp_key not in obs:
+                continue
+            timestamp = np.asarray(obs[timestamp_key]).reshape(-1)
+            if timestamp.size != 1 or not np.isfinite(timestamp[0]):
+                raise ValueError(f"{timestamp_key} 必须是有限标量")
+        return tuple(frame_numbers)
+
+    def _reset_recording_diagnostics(self) -> None:
+        """Reset wall-clock-only counters without touching saved data."""
+
+        self._recording_started_monotonic: Optional[float] = None
+        self._last_recorded_frame_monotonic: Optional[float] = None
+        self._recorded_frame_count = 0
+        self._missed_frame_deadlines = 0
+        self._max_schedule_lateness_s = 0.0
+        self._max_frame_interval_s = 0.0
+        self._camera_frame_gate_enabled = False
+        self._last_recorded_camera_frames: Optional[tuple[int, ...]] = None
+
+    def _start_recording_diagnostics(
+        self,
+        frame_monotonic: float,
+        camera_frames: Optional[tuple[int, ...]],
+    ) -> None:
+        self._reset_recording_diagnostics()
+        self._recording_started_monotonic = frame_monotonic
+        self._last_recorded_frame_monotonic = frame_monotonic
+        self._recorded_frame_count = 1
+        self._camera_frame_gate_enabled = camera_frames is not None
+        self._last_recorded_camera_frames = camera_frames
+
+    def _camera_frames_advanced(
+        self,
+        obs: Dict[str, Any],
+    ) -> tuple[bool, Optional[tuple[int, ...]]]:
+        camera_frames = self._camera_frame_identity(obs)
+        if not self._camera_frame_gate_enabled:
+            return True, camera_frames
+        if camera_frames is None:
+            raise ValueError("录制中相机帧元数据丢失")
+
+        previous = self._last_recorded_camera_frames
+        if previous is None:
+            raise RuntimeError("相机新帧门控状态异常")
+        if any(current < last for current, last in zip(camera_frames, previous)):
+            raise ValueError(
+                "录制中相机 frame_number 回退："
+                f"previous={previous}, current={camera_frames}"
+            )
+        return (
+            all(current > last for current, last in zip(camera_frames, previous)),
+            camera_frames,
+        )
+
+    def _note_scheduled_frame(
+        self,
+        frame_monotonic: float,
+        scheduled_monotonic: float,
+        elapsed_deadlines: int,
+    ) -> None:
+        """Account for one saved frame and any deadlines skipped before it."""
+
+        previous_frame = self._last_recorded_frame_monotonic
+        if previous_frame is not None:
+            self._max_frame_interval_s = max(
+                self._max_frame_interval_s,
+                frame_monotonic - previous_frame,
+            )
+        self._last_recorded_frame_monotonic = frame_monotonic
+        self._recorded_frame_count += 1
+        self._missed_frame_deadlines += max(0, elapsed_deadlines - 1)
+        self._max_schedule_lateness_s = max(
+            self._max_schedule_lateness_s,
+            frame_monotonic - scheduled_monotonic,
+        )
+
+    def _print_recording_diagnostics(
+        self,
+        stopped_monotonic: float,
+        outcome: str,
+    ) -> None:
+        """Print the real-time cadence; LeRobot timestamps remain unchanged."""
+
+        started = self._recording_started_monotonic
+        last_frame = self._last_recorded_frame_monotonic
+        if started is None or last_frame is None:
+            return
+
+        wall_duration_s = max(0.0, stopped_monotonic - started)
+        frame_span_s = max(0.0, last_frame - started)
+        effective_fps = (
+            (self._recorded_frame_count - 1) / frame_span_s
+            if self._recorded_frame_count >= 2 and frame_span_s > 0.0
+            else None
+        )
+        scheduled_slots = (
+            self._recorded_frame_count + self._missed_frame_deadlines
+        )
+        missed_ratio = (
+            self._missed_frame_deadlines / scheduled_slots
+            if scheduled_slots > 0
+            else 0.0
+        )
+
+        if outcome.startswith("已丢弃"):
+            judgment = f"⚠️ 本 Episode {outcome}；诊断仅供排查，数据未保留。"
+        elif self._recorded_frame_count < 2:
+            judgment = "⚠️ 样本不足：至少录制 2 帧才能判断实际墙钟帧率。"
+        elif self._missed_frame_deadlines > 0:
+            judgment = (
+                "⚠️ 异常：检测到采样时间点被跳过，实际采集曾低于目标帧率。"
+            )
+        elif (
+            frame_span_s >= 1.0
+            and effective_fps is not None
+            and effective_fps < self.fps * 0.98
+        ):
+            judgment = (
+                "⚠️ 注意：未跨过调度点，但有效墙钟帧率低于目标值的 98%。"
+            )
+        else:
+            judgment = "✅ 正常：未检测到被跳过的采样时间点。"
+
+        effective_fps_text = (
+            f"{effective_fps:.3f} fps"
+            if effective_fps is not None
+            else "无法计算（少于 2 帧）"
+        )
+        max_interval_text = (
+            f"{self._max_frame_interval_s * 1000.0:.3f} ms"
+            if self._recorded_frame_count >= 2
+            else "无法计算（少于 2 帧）"
+        )
+        print(
+            "\n[LeRobot] 📊 Episode 采集时序诊断\n"
+            f"  本回合状态: {outcome}\n"
+            f"  目标帧率: {self.fps} fps "
+            f"(周期 {self._frame_period * 1000.0:.3f} ms)\n"
+            f"  录制墙钟时长: {wall_duration_s:.3f} s\n"
+            f"  已采集帧数: {self._recorded_frame_count}\n"
+            f"  有效墙钟帧率: {effective_fps_text}\n"
+            f"  错过采样点: {self._missed_frame_deadlines} "
+            f"({missed_ratio * 100.0:.3f}%)\n"
+            f"  最大调度延迟: {self._max_schedule_lateness_s * 1000.0:.3f} ms\n"
+            f"  最大相邻帧间隔: {max_interval_text}\n"
+            f"  判断: {judgment}"
+        )
+
     def _abort_invalid_episode(self, missing: str) -> None:
+        stopped_monotonic = time.monotonic()
         print(
             f"[LeRobot] {missing}中断；丢弃当前未完成 Episode，"
             "禁止写入陈旧或占位数据。"
         )
         self.dataset.clear_episode_buffer()
+        self._print_recording_diagnostics(
+            stopped_monotonic,
+            outcome=f"已丢弃（{missing}中断）",
+        )
         self.is_recording = False
         self._next_frame_monotonic = None
+        self._episode_pending_decision = False
+        self._reset_recording_diagnostics()
 
     def update(
         self,
@@ -524,8 +744,10 @@ class LeRobotSaveInterface:
     ) -> Optional[str]:
         # 每帧调用一次，轮询键盘状态，驱动录制状态机。
         # 状态机流转：
-        #   待机(normal) --[S键]--> 录制中(start→save) --[Q键]--> 待机(normal)
-        #                                                --[Esc键]--> 退出(quit)
+        #   待机 --[S]--> 录制中(start→save) --[Q]--> 等待确认
+        #                                        --[K]--> 保存后待机
+        #                                        --[D]--> 删除后待机
+        #   录制中/等待确认 --[Esc]--> 自动保留后退出
         if self._closed:
             raise RuntimeError("LeRobotSaveInterface 已关闭")
         state = (
@@ -543,14 +765,39 @@ class LeRobotSaveInterface:
             # S 键按下时触发一次。立即写入第一帧，再设置录制标志。
             # 注意：KBReset 只在按键帧返回 "start"，下一帧起持续返回 "save"，
             # 若不在此写帧，每个 Episode 的第一帧会永远丢失。
-            if not self.is_recording:
+            if self._episode_pending_decision:
+                print(
+                    "[LeRobot] 当前 Episode 正在等待确认；"
+                    "请先按 [K] 保留或按 [D] 删除，之后才能按 S 录制下一条。"
+                )
+            elif not self.is_recording:
                 if not inputs_ready:
                     print(f"[LeRobot] {missing_input}未就绪，拒绝开始录制。")
                     return None
                 current_count = self.dataset.num_episodes + 1
+                camera_frames = self._camera_frame_identity(obs)
+                if (
+                    self.require_camera_frame_metadata
+                    and camera_frames is None
+                ):
+                    print(
+                        "[LeRobot] wrist/base frame_number 未就绪，"
+                        "拒绝开始录制，避免重复旧画面。"
+                    )
+                    return None
                 print(f"\n[LeRobot] 🎥 开始录制第 【{current_count}】 条 Episode...")
                 self.is_recording = True
+                first_frame_monotonic = time.monotonic()
                 self._add_frame(obs, action)
+                self._start_recording_diagnostics(
+                    first_frame_monotonic,
+                    camera_frames,
+                )
+                if self._camera_frame_gate_enabled:
+                    print(
+                        "[LeRobot] 🎞️ 双相机新帧门控已启用；"
+                        "wrist/base frame_number 均前进后才写入下一帧。"
+                    )
                 self._next_frame_monotonic = time.monotonic() + self._frame_period
 
         elif state == "save":
@@ -562,33 +809,95 @@ class LeRobotSaveInterface:
                 and self._next_frame_monotonic is not None
                 and now >= self._next_frame_monotonic
             ):
+                try:
+                    cameras_advanced, camera_frames = (
+                        self._camera_frames_advanced(obs)
+                    )
+                except (TypeError, ValueError) as exc:
+                    self._abort_invalid_episode(f"相机帧元数据异常: {exc}")
+                    return None
+                if not cameras_advanced:
+                    # Keep the current deadline pending and retry with the next
+                    # observation. Never duplicate a cached source image just
+                    # to fill a nominal 30 fps slot.
+                    return None
+                scheduled_monotonic = self._next_frame_monotonic
                 self._add_frame(obs, action)
+                self._last_recorded_camera_frames = camera_frames
                 # Advance on the ideal fps grid instead of resetting to `now`.
                 # This avoids turning 30 fps into 25 fps in a 100 Hz loop.
+                elapsed_deadlines = 0
                 while self._next_frame_monotonic <= now:
                     self._next_frame_monotonic += self._frame_period
+                    elapsed_deadlines += 1
+                self._note_scheduled_frame(
+                    now,
+                    scheduled_monotonic,
+                    elapsed_deadlines,
+                )
 
         elif state == "normal" and self.is_recording:
-            # Q 键按下时触发。将本 Episode 的缓存数据编码落盘（视频编码在此阶段完成，
-            # 可能耗时数秒），但保持当前批次的 writer 打开，让后续 Episode
-            # 按 LeRobot v3 规则合并写入当前 Parquet/MP4。
-            print("[LeRobot] ⏹️ 保存当前 Episode (编码视频中)...")
-            completed_episodes = self._save_current_episode()
+            # Q 键按下时停止采样并进入非阻塞确认状态。此时 Episode 仍只在
+            # LeRobot buffer/临时图片中，尚未编码或写入数据集，因此 D 可以
+            # 安全删除而不需要改写已经合并的 Parquet/MP4。
+            stopped_monotonic = time.monotonic()
             self.is_recording = False
             self._next_frame_monotonic = None
+            self._episode_pending_decision = True
+            self._print_recording_diagnostics(
+                stopped_monotonic,
+                outcome="待确认（K 保留 / D 删除）",
+            )
+            print(
+                "[LeRobot] ⏸️ 当前 Episode 尚未写入数据集：\n"
+                "  按 [K]：保留并编码保存\n"
+                "  按 [D]：删除本条 Episode\n"
+                "  等待选择期间遥操继续运行；编码保存可能耗时数秒。"
+            )
+
+        elif state == "keep_episode" and self._episode_pending_decision:
+            print("[LeRobot] ⏹️ 保留当前 Episode (编码视频中)...")
+            completed_episodes = self._save_current_episode()
+            self._episode_pending_decision = False
+            self._reset_recording_diagnostics()
             print(
                 "[LeRobot] ✅ Episode 已加入当前采集批次！当前数据集共 "
                 f"【{completed_episodes}】 条轨迹；可继续按 S 录制，"
                 "或按 Esc/Ctrl+C 正常结束批次并统一 finalize。"
             )
 
+        elif state == "delete_episode" and self._episode_pending_decision:
+            pending_frames = int(self.dataset.episode_buffer.get("size", 0))
+            self.dataset.clear_episode_buffer(delete_images=True)
+            self._episode_pending_decision = False
+            self._reset_recording_diagnostics()
+            print(
+                "[LeRobot] 🗑️ 当前 Episode 已删除且未写入数据集 "
+                f"（清理 {pending_frames} 帧）；历史 Episode 不受影响。"
+            )
+
         elif state == "quit":
-            # Esc 键按下时触发。若正在录制则先保存当前 Episode，再通知控制循环退出。
+            # Esc 键退出时采用保守策略：录制中或已经按 Q 等待确认的
+            # Episode 都自动保留，避免退出事件造成不可恢复的数据丢失。
             if self.is_recording:
+                stopped_monotonic = time.monotonic()
                 print("[LeRobot] ⏹️ 保存当前 Episode (编码视频中)...")
                 self._save_current_episode()
+                self._print_recording_diagnostics(
+                    stopped_monotonic,
+                    outcome="已保存",
+                )
                 self.is_recording = False
                 self._next_frame_monotonic = None
+                self._reset_recording_diagnostics()
+            elif self._episode_pending_decision:
+                print(
+                    "[LeRobot] Esc 退出：自动保留等待确认的当前 Episode "
+                    "(编码视频中)..."
+                )
+                self._save_current_episode()
+                self._episode_pending_decision = False
+                self._reset_recording_diagnostics()
             self.close()
             print("[LeRobot] ✅ 退出程序。")
             return "quit"
@@ -596,12 +905,21 @@ class LeRobotSaveInterface:
         return None
 
     def close(self) -> None:
-        """Discard an incomplete episode and finalize all completed data."""
+        """Resolve pending review, discard incomplete data, and finalize."""
 
         if self._closed:
             return
 
         try:
+            if self._episode_pending_decision:
+                print(
+                    "[LeRobot] 程序关闭：自动保留已经按 Q、但尚未按 K/D "
+                    "确认的当前 Episode (编码视频中)..."
+                )
+                self._save_current_episode()
+                self._episode_pending_decision = False
+                self._reset_recording_diagnostics()
+
             episode_buffer = getattr(self.dataset, "episode_buffer", None)
             pending_frames = (
                 int(episode_buffer.get("size", 0))
@@ -609,11 +927,17 @@ class LeRobotSaveInterface:
                 else 0
             )
             if pending_frames > 0:
+                stopped_monotonic = time.monotonic()
                 print(
                     "[LeRobot] 中断发生在 Episode 录制中；"
                     f"丢弃 {pending_frames} 帧未完成数据，保留此前已完成轨迹。"
                 )
                 self.dataset.clear_episode_buffer(delete_images=True)
+                if self.is_recording:
+                    self._print_recording_diagnostics(
+                        stopped_monotonic,
+                        outcome="已丢弃（程序中断）",
+                    )
             self.dataset.finalize()
             print(
                 "[LeRobot] ✅ 当前采集批次已 finalize；数据集共 "
@@ -621,8 +945,17 @@ class LeRobotSaveInterface:
                 "下次可用同一 repo_id 在原目录继续追加。"
             )
         finally:
+            stop_image_writer = getattr(
+                getattr(self, "dataset", None),
+                "stop_image_writer",
+                None,
+            )
+            if callable(stop_image_writer):
+                stop_image_writer()
             self.is_recording = False
             self._next_frame_monotonic = None
+            self._episode_pending_decision = False
+            self._reset_recording_diagnostics()
             if self._owns_keyboard:
                 close_keyboard = getattr(self.kb_interface, "close", None)
                 if close_keyboard is not None:
@@ -640,6 +973,7 @@ def run_control_loop(
     keyboard_interface: Optional[Any] = None,
     arm_safety_controller: Optional[Any] = None,
     arm_toggle_source: Optional[Callable[[], bool]] = None,
+    timing_print_hz: float = DEFAULT_TIMING_PRINT_HZ,
 ) -> None:
     """Run the main control loop.
 
@@ -652,7 +986,10 @@ def run_control_loop(
         keyboard_interface: Shared keyboard interface for global control events
         arm_safety_controller: Optional arm pause/home state machine
         arm_toggle_source: Callable that consumes a GELLO gripper press event
+        timing_print_hz: Maximum terminal timing refresh rate
     """
+    if print_timing and timing_print_hz <= 0:
+        raise ValueError("timing_print_hz 必须大于 0")
     # Check if we can use colors
     colors_available = False
     if use_colors:
@@ -668,23 +1005,29 @@ def run_control_loop(
 
     print(start_msg)
 
-    start_time = time.time()
+    start_time = time.monotonic()
+    next_timing_print = start_time
+    timing_print_period = 1.0 / timing_print_hz if print_timing else 0.0
     obs = env.get_obs()
 
     try:
         while True:
             if print_timing:
-                num = time.time() - start_time
-                message = f"\rTime passed: {round(num, 2)}          "
+                now = time.monotonic()
+                if now >= next_timing_print:
+                    num = now - start_time
+                    message = f"\rTime passed: {round(num, 2)}          "
 
-                if colors_available:
-                    print(
-                        colored(message, color="white", attrs=["bold"]),
-                        end="",
-                        flush=True,
-                    )
-                else:
-                    print(message, end="", flush=True)
+                    if colors_available:
+                        print(
+                            colored(message, color="white", attrs=["bold"]),
+                            end="",
+                            flush=True,
+                        )
+                    else:
+                        print(message, end="", flush=True)
+                    while next_timing_print <= now:
+                        next_timing_print += timing_print_period
 
             keyboard_state = (
                 keyboard_interface.update()

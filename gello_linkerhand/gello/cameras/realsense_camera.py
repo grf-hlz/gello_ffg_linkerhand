@@ -1,6 +1,6 @@
 import os
 import time
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -61,12 +61,25 @@ class RealSenseCamera(CameraDriver):
             np.ndarray: The color image, shape=(H, W, 3)
             np.ndarray: The depth image, shape=(H, W, 1)
         """
+        image, depth, _ = self.read_with_metadata(img_size)
+        return image, depth
+
+    def read_with_metadata(
+        self,
+        img_size: Optional[Tuple[int, int]] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+        """Read one frameset and preserve the RealSense color-frame identity."""
+
         import cv2
 
         frames = self._pipeline.wait_for_frames()
         color_frame = frames.get_color_frame()
+        if not color_frame:
+            raise RuntimeError("RealSense frameset 缺少 color frame")
         color_image = np.asanyarray(color_frame.get_data())
         depth_frame = frames.get_depth_frame()
+        if not depth_frame:
+            raise RuntimeError("RealSense frameset 缺少 depth frame")
         depth_image = np.asanyarray(depth_frame.get_data())
         # depth_image = cv2.convertScaleAbs(depth_image, alpha=0.03)
         if img_size is None:
@@ -83,7 +96,13 @@ class RealSenseCamera(CameraDriver):
         else:
             depth = depth[:, :, None]
 
-        return image, depth
+        metadata: Dict[str, Any] = {
+            "frame_number": int(color_frame.get_frame_number()),
+            "hardware_timestamp_ms": float(color_frame.get_timestamp()),
+            "timestamp_domain": str(color_frame.get_frame_timestamp_domain()),
+            "capture_monotonic": time.monotonic(),
+        }
+        return image, depth, metadata
 
     def close(self) -> None:
         """Stop the RealSense pipeline and release the USB device."""
