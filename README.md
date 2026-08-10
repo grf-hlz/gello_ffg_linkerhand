@@ -535,32 +535,37 @@ CAN 在启动 O6 前由 `scripts/setup_can.sh` 拉起。任何 `.env` 或 SDK �
 | GELLO / FTDI | `1-1.4`，与 PCAN 共用 Hub | `480M` | 带宽足够，但曾在此路径发生 `-71` 断链 |
 | 鼠标接收器 | USB 2 Hub | `12M` | 低带宽 |
 
-FFG 未接入这次快照，但它也是低带宽 USB 串口设备。因此不需要、也不建议把所有设备都接到同一个拓展坞。当前设备的推荐分配是：
+FFG 未接入这次历史快照，但它也是低带宽 USB 串口设备。当前实物接线已调整为“两台 RealSense 和 FFG 分别直连电脑，GELLO/O6/鼠标使用独立供电拓展坞”，推荐分配如下：
 
 | 物理接口 | 推荐设备 | 原因 |
 |---|---|---|
 | 电脑 USB-A 3.0 #1 | D415 腕部相机 | 高带宽，且线缆会随机械臂运动，直连更稳定 |
-| 电脑 USB-A 3.0 #2 | GELLO（USB-A → USB-C 数据线） | 把鼠标移到拓展坞，让曾出现 `USB -71` 的 FTDI 脱离共享 Hub |
+| 电脑 USB-A 3.0 #2 | D435 全局相机 | 与 D415 分开直连，避免两路 RealSense 共享拓展坞的带宽和供电 |
+| 电脑 USB-A 3.0 #3 | FFG 接收器 | 与 FTDI/PCAN 分开，减少低速 USB 设备批量重枚举时的相互影响 |
 | 电脑 USB-C | 外接显示器 | 保持当前接法 |
-| 拓展坞 USB 3.0 数据口 | D435 全局相机 | 相机固定不动；必须保持 `5000M` 协商速率 |
-| 拓展坞其余数据口 | O6 / PCAN、FFG、鼠标接收器 | 三者都是低带宽设备，可共享 Hub |
+| 拓展坞 USB-A 数据口 | O6 / PCAN-USB | 低带宽 CAN 适配器，可与其他低带宽设备共享 Hub |
+| 拓展坞 USB-C **下行数据口** | GELLO | 必须确认该口支持 USB 数据，不能插 `PD IN`/充电专用口 |
+| 拓展坞 USB-A 数据口 | 鼠标接收器 | 低带宽，放在拓展坞不占用电脑直连接口 |
 
 连接图：
 
 ```text
 电脑 USB-A 3.0 #1 ── D415
-电脑 USB-A 3.0 #2 ── GELLO（A → C 数据线）
-电脑 USB-C       ── 外接显示器
+电脑 USB-A 3.0 #2 ── D435
+电脑 USB-A 3.0 #3 ── FFG
+电脑 USB-C         ── 外接显示器
 
-拓展坞 USB 3.0 ── D435
-拓展坞其余端口 ── O6 / PCAN
-                 ├── FFG
-                 └── 鼠标接收器
+拓展坞（HOST/上行数据线仍须接电脑；另接独立电源）
+  ├── USB-A O6 / PCAN
+  ├── USB-C GELLO
+  └── USB-A 鼠标接收器
 ```
 
-D435 放在拓展坞上的前提是：拓展坞的上行链路是真正 USB 3 / 5 Gbps，最好有独立供电。拓展坞上的 USB-C 口只有在明确标注为数据/SuperSpeed 时才能接设备；如果是 `PD IN` 或充电口则不能使用。RealSense 官方建议在带宽极限场景优先直连电脑，必须使用 Hub 时选独立供电型，并使用尽量短、质量可靠的线缆：[RealSense D400 多相机指南](https://dev.realsenseai.com/docs/multiple-depth-cameras-configuration/)、[D400 系列数据手册](https://dev.realsenseai.com/download/42003/)。
+D415 和 D435 现在都直连电脑，符合 RealSense 在多相机和带宽压力场景下优先使用主机独立端口的建议；两条相机线仍应尽量短且质量可靠：[RealSense D400 多相机指南](https://dev.realsenseai.com/docs/multiple-depth-cameras-configuration/)、[D400 系列数据手册](https://dev.realsenseai.com/download/42003/)。
 
-如果拓展坞没有独立供电，先按上述接法做全负载测试；只要 D435 出现 `Frame didn't arrive`、USB reset，或在 `lsusb -t` 中降为 `480M`，就应更换为有独立供电的 USB 3 Hub。不要为了让两个相机都直连而重新把 GELLO 放回已出现过 `-71` 的不稳定 Hub；如果拓展坞确实无法稳定承载 D435，应优先增加可靠的独立供电 Hub 或独立 USB 控制器。
+**拓展坞建议始终接独立电源。** 虽然 O6/PCAN、GELLO FTDI 和鼠标都不需要高带宽，但它们会共享拓展坞的 5V 电源和上行链路；本机历史上又出现过 FTDI `error -71` 以及多个低速 USB 设备成批断开。独立供电可以减少电脑端口供电不足、负载瞬态和线缆压降造成的重枚举风险。USB-IF 对自供电 Hub 的要求也是在负载下维持合规的下行 VBUS，而总线供电 Hub 可用功率受上行口限制：[USB-IF Hub 供电说明](https://www.usb.org/sites/default/files/USB_Upstream_Facing_Port_Powered_Hub_White_Paper_0.9.pdf)。
+
+使用拓展坞原装电源，或使用电压/PD 协议匹配且额定功率不低于厂家要求的电源；建议先给拓展坞供电，再连接其电脑 `HOST`/上行数据线和设备，并在整段遥操/采集期间保持供电。独立电源不能代替这条上行数据线。这里的独立电源只负责 USB Hub 和接口侧供电，不能替代 O6、GELLO 执行器本身所需的专用电源。独立供电也不会增加 USB 带宽，不能修复坏线、松动接头、劣质 Hub 芯片或接地干扰；若仍出现 `-71`/批量断开，应优先更换 GELLO 数据线或让 GELLO 使用单独的可靠有源 Hub/主机控制器。
 
 重新接线并把所有设备上电后检查：
 
@@ -572,7 +577,7 @@ journalctl -kf | rg --line-buffered 'FTDI|disconnect|reset|-71|usb'
 验收标准：
 
 - D415 和 D435 都显示 `5000M`；任一相机显示 `480M` 都代表已降级到 USB 2，需换端口或线缆；
-- GELLO FTDI 显示 `480M` 正常，PCAN 显示 `12M` 也正常；
+- GELLO FTDI 显示 `480M` 正常，PCAN 显示 `12M` 也正常；FFG 按其 USB 串口芯片显示 `12M` 或 `480M` 均不构成相机带宽异常；
 - 持续运行时内核日志不再出现 `-71`、`USB disconnect`、相机 reset 或重枚举；
 - 用束固定 USB 接头并做应力释放；USB 数据线不与 GELLO/O6 电机电源线、UR5 动力线长距离并行捆扎。
 
