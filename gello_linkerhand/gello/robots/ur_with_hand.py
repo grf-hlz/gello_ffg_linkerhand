@@ -95,6 +95,37 @@ class URWithHandRobot(Robot):
         # 灵巧手：非阻塞写目标缓存
         self._hand.command_joint_state(js[UR_NUM_DOFS:])
 
+    def move_arm_to_joint_state(
+        self,
+        joint_state: np.ndarray,
+        speed_rad_s: float = 0.5,
+        acceleration_rad_s2: float = 1.0,
+    ) -> np.ndarray:
+        """Move only the UR arm before teleoperation; leave O6 untouched."""
+
+        target = np.asarray(joint_state, dtype=np.float64).reshape(-1)
+        if target.shape != (UR_NUM_DOFS,):
+            raise ValueError(
+                f"UR5 启动回位期望 {UR_NUM_DOFS} 维目标，收到 {target.shape}"
+            )
+        move_arm = getattr(self._ur, "move_to_joint_state", None)
+        if callable(move_arm):
+            return np.asarray(
+                move_arm(
+                    target,
+                    speed_rad_s=speed_rad_s,
+                    acceleration_rad_s2=acceleration_rad_s2,
+                ),
+                dtype=np.float64,
+            )
+
+        # Keep the server's --mock mode useful even though PrintRobot does not
+        # implement the optional blocking-move extension.
+        if self._mock:
+            self._ur.command_joint_state(target)
+            return np.asarray(self._ur.get_joint_state(), dtype=np.float64)
+        raise RuntimeError("当前 UR follower 不支持启动 moveJ")
+
     def get_observations(self) -> Dict[str, np.ndarray]:
         ur_obs = self._ur.get_observations()
         ur_joints = np.asarray(ur_obs["joint_positions"], dtype=np.float64).reshape(-1)[

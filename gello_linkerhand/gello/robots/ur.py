@@ -88,6 +88,46 @@ class URRobot(Robot):
             self.gripper.move(gripper_pos, 255, 10)
         self.robot.waitPeriod(t_start)
 
+    def move_to_joint_state(
+        self,
+        joint_state: np.ndarray,
+        speed_rad_s: float = 0.5,
+        acceleration_rad_s2: float = 1.0,
+    ) -> np.ndarray:
+        """Blocking joint-space move used before the high-rate servo loop.
+
+        ``servoJ`` is appropriate once teleoperation is running, but startup
+        homing is a single point-to-point operation.  ``moveJ`` lets the UR
+        controller enforce the requested joint speed and acceleration without
+        involving the Linker Hand command path.
+        """
+
+        target = np.asarray(joint_state, dtype=np.float64).reshape(-1)
+        if target.shape != (6,):
+            raise ValueError(f"UR moveJ 期望 6 维目标，收到 {target.shape}")
+        if not np.isfinite(target).all():
+            raise ValueError("UR moveJ 目标包含 NaN/Inf")
+        if not np.isfinite(speed_rad_s) or speed_rad_s <= 0:
+            raise ValueError("UR moveJ 速度必须为正有限值")
+        if not np.isfinite(acceleration_rad_s2) or acceleration_rad_s2 <= 0:
+            raise ValueError("UR moveJ 加速度必须为正有限值")
+
+        # End a possibly lingering servo session before issuing a blocking
+        # point-to-point command.  The RTDE control script remains connected.
+        self.robot.servoStop()
+        moved = self.robot.moveJ(
+            target.tolist(),
+            float(speed_rad_s),
+            float(acceleration_rad_s2),
+        )
+        if moved is False:
+            raise RuntimeError("UR 控制器拒绝执行启动 moveJ")
+
+        actual = np.asarray(self.r_inter.getActualQ(), dtype=np.float64).reshape(-1)
+        if actual.shape != (6,) or not np.isfinite(actual).all():
+            raise RuntimeError(f"UR moveJ 完成后返回非法关节状态: {actual}")
+        return actual
+
     def freedrive_enabled(self) -> bool:
         """Check if the robot is in freedrive mode.
 

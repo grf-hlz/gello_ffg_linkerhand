@@ -12,7 +12,7 @@ follower         = URWithHandRobot(12 维), 由 experiments/launch_nodes.py --ro
     # 终端C: python experiments/launch_nodes.py --robot ur_linkerhand --robot-ip 192.168.1.10
     # 终端D(本脚本):
     python experiments/run_teleop_linkerhand.py \
-        --gello-port /dev/serial/by-id/usb-FTDI_..._FTBTJFYI-if00-port0 \
+        --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0 \
         --use-save-interface --task-name "pick up the cube"
 """
 
@@ -38,17 +38,18 @@ from gello.agents.ffg_glove_agent import (
 )
 from gello.env import RobotEnv
 from gello.hand_io import DEFAULT_BRIDGE_HOST, DEFAULT_GLOVE_PORT, O6_SAFE_OPEN
-from gello.utils.touch_visualizer import (
-    TouchVisualizerProcess,
-    resolve_ros2_hand_setup,
-)
 from gello.utils.arm_safety import DEFAULT_ARM_MAX_STEP_RAD
-from gello.zmq_core.robot_node import ZMQClientRobot
 from gello.zmq_core.camera_node import ZMQClientCamera
+from gello.zmq_core.robot_node import ZMQClientRobot
 
 ARM_DOFS = 6
 HAND_DOFS = 6
 TOTAL_DOFS = ARM_DOFS + HAND_DOFS  # 12
+DEFAULT_STARTUP_ARM_SPEED_RAD_S = 0.5
+DEFAULT_STARTUP_ARM_ACCELERATION_RAD_S2 = 1.0
+MAX_STARTUP_ARM_SPEED_RAD_S = 1.0
+MAX_STARTUP_ARM_ACCELERATION_RAD_S2 = 2.0
+STARTUP_ARM_COMPLETION_TOLERANCE_RAD = 0.03
 
 
 @dataclass
@@ -63,7 +64,13 @@ class Args:
 
     # GELLO 主臂（六关节控制 UR5；夹爪仅作为暂停/恢复安全按钮）
     gello_port: Optional[str] = None
-    start_joints: Optional[Tuple[float, ...]] = None  # UR 6 维, 用于 GELLO 偏移对齐
+    # 显式传入时，先让 UR5 moveJ 到这 6 个关节角，再用于 GELLO 偏移对齐。
+    start_joints: Optional[Tuple[float, ...]] = None
+    # 启动 moveJ 默认约 28.6 deg/s，属于兼顾效率与安全余量的中等速度。
+    startup_arm_speed_rad_s: float = DEFAULT_STARTUP_ARM_SPEED_RAD_S
+    startup_arm_acceleration_rad_s2: float = (
+        DEFAULT_STARTUP_ARM_ACCELERATION_RAD_S2
+    )
 
     # FFG 手套（经 ros2_hand_bridge.py 转发的 ZMQ）
     glove_host: str = DEFAULT_BRIDGE_HOST
@@ -79,10 +86,12 @@ class Args:
     image_writer_threads: int = 8
     task_name: str = "UR5 + LinkerHand O6 Teleoperation Task"
     no_touch: bool = False  # 关闭 (5,10,4) 矩阵触觉采集
-    # 默认关闭；仅显式传 --touch-visualizer 且真实采集触觉时启动
+    # 兼容旧命令；触觉现在始终绘制在统一 Pygame 仪表盘中，不再启动 Qt 子窗口。
     touch_visualizer: bool = False
-    # 默认自动寻找同级 ros2_hand_ws/install/setup.bash
+    # 已弃用，仅为旧命令行兼容保留。
     touch_visualizer_setup: Optional[str] = None
+    # 统一 Pygame 仪表盘刷新率；不改变控制频率或 LeRobot fps。
+    dashboard_fps: float = 30.0
 
     # UR5 安全回位：每个 100 Hz 控制周期的单关节最大目标变化
     arm_reset_max_step_rad: float = DEFAULT_ARM_MAX_STEP_RAD
@@ -91,11 +100,35 @@ class Args:
 
     def __post_init__(self):
         if self.start_joints is not None:
-            self.start_joints = np.array(self.start_joints)
+            self.start_joints = np.asarray(self.start_joints, dtype=np.float64)
+            if self.start_joints.shape != (ARM_DOFS,):
+                raise ValueError(
+                    f"--start-joints 必须恰好包含 {ARM_DOFS} 个关节角"
+                )
+            if not np.isfinite(self.start_joints).all():
+                raise ValueError("--start-joints 不能包含 NaN/Inf")
+        if not (
+            0 < self.startup_arm_speed_rad_s <= MAX_STARTUP_ARM_SPEED_RAD_S
+        ):
+            raise ValueError(
+                "--startup-arm-speed-rad-s 必须在 (0, "
+                f"{MAX_STARTUP_ARM_SPEED_RAD_S}] 范围内"
+            )
+        if not (
+            0
+            < self.startup_arm_acceleration_rad_s2
+            <= MAX_STARTUP_ARM_ACCELERATION_RAD_S2
+        ):
+            raise ValueError(
+                "--startup-arm-acceleration-rad-s2 必须在 (0, "
+                f"{MAX_STARTUP_ARM_ACCELERATION_RAD_S2}] 范围内"
+            )
         if self.arm_reset_max_step_rad <= 0:
             raise ValueError("--arm-reset-max-step-rad 必须大于 0")
         if self.image_writer_threads < 0:
             raise ValueError("--image-writer-threads 不能小于 0")
+        if self.dashboard_fps <= 0:
+            raise ValueError("--dashboard-fps 必须大于 0")
 
 
 def _build_arm_agent(args: Args):
@@ -195,7 +228,69 @@ def _wait_for_ros2_inputs(
     return False
 
 
-def _move_arm_to_start(
+def _move_ur5_to_configured_start(
+    robot,
+    start_joints: Optional[np.ndarray],
+    *,
+    speed_rad_s: float,
+    acceleration_rad_s2: float,
+    completion_tolerance_rad: float = STARTUP_ARM_COMPLETION_TOLERANCE_RAD,
+) -> Optional[np.ndarray]:
+    """Run the first hardware action: a blocking UR-only moveJ to start."""
+
+    if start_joints is None:
+        print(
+            "[run_teleop] ℹ️ 未传 --start-joints，跳过 UR5 自动启动回位。"
+        )
+        return None
+
+    target = np.asarray(start_joints, dtype=np.float64).reshape(-1)
+    move_arm = getattr(robot, "move_arm_to_joint_state", None)
+    if not callable(move_arm):
+        raise RuntimeError(
+            "当前 follower 不支持启动回位；请先重启更新后的 "
+            "experiments/launch_nodes.py --robot ur_linkerhand"
+        )
+
+    print(
+        "[run_teleop] UR5 启动第一步：先移动到 --start-joints；"
+        "此时尚未初始化相机、GELLO、FFG 或数据集。"
+    )
+    print(
+        "[run_teleop] UR5 moveJ 目标: "
+        + np.array2string(target, precision=3)
+    )
+    print(
+        f"[run_teleop] UR5 moveJ 中等速度: {speed_rad_s:.3f} rad/s，"
+        f"加速度: {acceleration_rad_s2:.3f} rad/s²"
+    )
+    started = time.monotonic()
+    actual = np.asarray(
+        move_arm(
+            target,
+            speed_rad_s=speed_rad_s,
+            acceleration_rad_s2=acceleration_rad_s2,
+        ),
+        dtype=np.float64,
+    ).reshape(-1)
+    if actual.shape != (ARM_DOFS,) or not np.isfinite(actual).all():
+        raise RuntimeError(f"UR5 启动回位返回非法关节状态: {actual}")
+
+    max_error = float(np.max(np.abs(actual - target)))
+    if max_error > completion_tolerance_rad:
+        raise RuntimeError(
+            "UR5 启动回位未到位："
+            f"最大误差 {max_error:.4f} rad，"
+            f"允许 {completion_tolerance_rad:.4f} rad"
+        )
+    print(
+        f"[run_teleop] ✅ UR5 已到初始位置（{time.monotonic() - started:.2f} s，"
+        f"最大误差 {max_error:.4f} rad）；继续初始化其余链路。"
+    )
+    return actual
+
+
+def _align_arm_to_gello(
     env: RobotEnv,
     agent,
     max_delta_per_step: float = 0.01,
@@ -206,7 +301,7 @@ def _move_arm_to_start(
     灵巧手维度是 0~255 电机值, delta 天然很大, 不能套用机械臂的安全阈值,
     因此启动安全检查只针对前 6 维机械臂。
     """
-    print("[run_teleop] 机械臂移动到 GELLO 起始位姿 ...")
+    print("[run_teleop] 校验并微调 UR5 与 GELLO 起始目标 ...")
     obs = env.get_obs()
     cur = obs["joint_positions"]
     start_action = agent.act(obs)
@@ -245,7 +340,6 @@ def _move_arm_to_start(
 def main(args: Args):
     keyboard_interface = None
     save_interface = None
-    touch_visualizer = None
 
     # follower（UR5+O6）与相机客户端
     if args.mock:
@@ -254,6 +348,22 @@ def main(args: Args):
         robot_client = PrintRobot(TOTAL_DOFS, dont_print=True)
         camera_clients = {}
     else:
+        # The first request sent to any hardware service is deliberately the
+        # UR-only blocking move.  Cameras, GELLO, FFG, and datasets are created
+        # only after the arm is confirmed at --start-joints.
+        robot_client = ZMQClientRobot(port=args.robot_port, host=args.hostname)
+        try:
+            _move_ur5_to_configured_start(
+                robot_client,
+                args.start_joints,
+                speed_rad_s=args.startup_arm_speed_rad_s,
+                acceleration_rad_s2=args.startup_arm_acceleration_rad_s2,
+            )
+        except Exception as exc:
+            robot_client.close()
+            print(f"[run_teleop] ❌ UR5 启动回位失败，未启动其余链路: {exc}")
+            raise
+
         camera_clients = {
             "wrist": ZMQClientCamera(
                 port=args.wrist_camera_port,
@@ -268,7 +378,6 @@ def main(args: Args):
                 wait_for_new_frame=False,
             ),
         }
-        robot_client = ZMQClientRobot(port=args.robot_port, host=args.hostname)
 
     env = RobotEnv(robot_client, control_rate_hz=args.hz, camera_dict=camera_clients)
     if camera_clients:
@@ -286,35 +395,12 @@ def main(args: Args):
     agent = CombinedArmHandAgent(arm_agent, hand_agent)
 
     try:
-        if (
-            args.use_save_interface
-            and not args.no_touch
-            and args.touch_visualizer
-            and not args.mock
-        ):
-            try:
-                visualizer_setup = resolve_ros2_hand_setup(
-                    args.touch_visualizer_setup
-                )
-                touch_visualizer = TouchVisualizerProcess(
-                    setup_path=visualizer_setup,
-                    hand_type="right",
-                )
-                print(
-                    "[run_teleop] 启动右手矩阵触觉可视化 "
-                    "（只读 pressure_diagram）..."
-                )
-                touch_visualizer.start()
-                print(
-                    "[run_teleop] 触觉可视化已启动；"
-                    "该窗口不发布灵巧手控制命令。"
-                )
-            except Exception as exc:
-                touch_visualizer = None
-                print(
-                    "[run_teleop] ⚠️ 触觉可视化启动失败，"
-                    f"采集/遥操主流程继续运行: {exc}"
-                )
+        if args.touch_visualizer or args.touch_visualizer_setup is not None:
+            print(
+                "[run_teleop] ℹ️ --touch-visualizer/"
+                "--touch-visualizer-setup 已弃用：触觉矩阵、wrist/base "
+                "与键盘状态现在默认显示在同一个 Pygame 仪表盘中。"
+            )
 
         if not args.mock:
             ready = _wait_for_ros2_inputs(
@@ -338,15 +424,24 @@ def main(args: Args):
                 f"维度不一致: agent={len(probe)}, robot={robot_dofs}, 期望 {TOTAL_DOFS}"
             )
 
-        if not args.mock and not _move_arm_to_start(env, agent):
+        if not args.mock and not _align_arm_to_gello(env, agent):
             return
 
         from gello.data_utils.keyboard_interface import KBReset
         from gello.utils.arm_safety import ArmSafetyController
 
-        keyboard_interface = KBReset()
+        keyboard_interface = KBReset(
+            dashboard_fps=args.dashboard_fps,
+            title="UR5 + Linker Hand O6 · Unified Teleoperation",
+        )
         arm_safety_controller = ArmSafetyController(
             max_step_rad=args.arm_reset_max_step_rad
+        )
+        print(
+            "[run_teleop] 统一 Pygame 可视化已启动："
+            "wrist + base + Tactile matrix + Episode/录制/GELLO 状态；"
+            f"独立渲染进程 PID={keyboard_interface.dashboard_pid}，"
+            "GUI 慢帧不会阻塞控制或 LeRobot 采样。"
         )
         print(
             "[run_teleop] 安全控制已启用（初始状态：FOLLOWING）：\n"
@@ -361,15 +456,21 @@ def main(args: Args):
         if args.use_save_interface:
             from gello.utils.control_utils import LeRobotSaveInterface
 
-            save_interface = LeRobotSaveInterface(
-                repo_id=args.repo_id,
-                fps=args.fps,
-                task_name=args.task_name,
-                collect_touch=not args.no_touch,
-                kb_interface=keyboard_interface,
-                image_writer_threads=args.image_writer_threads,
-                require_camera_frame_metadata=True,
+            keyboard_interface.show_notice(
+                "OPENING OR CREATING LEROBOT DATASET…"
             )
+            try:
+                save_interface = LeRobotSaveInterface(
+                    repo_id=args.repo_id,
+                    fps=args.fps,
+                    task_name=args.task_name,
+                    collect_touch=not args.no_touch,
+                    kb_interface=keyboard_interface,
+                    image_writer_threads=args.image_writer_threads,
+                    require_camera_frame_metadata=True,
+                )
+            finally:
+                keyboard_interface.clear_notice()
 
         from gello.utils.control_utils import run_control_loop
 
@@ -391,20 +492,20 @@ def main(args: Args):
         try:
             if save_interface is not None:
                 save_interface.close()
-            if keyboard_interface is not None:
-                keyboard_interface.close()
-            agent.close()
-            env.close()
-            close_robot = getattr(robot_client, "close", None)
-            if close_robot is not None:
-                close_robot()
-            for camera in camera_clients.values():
-                close_camera = getattr(camera, "close", None)
-                if close_camera is not None:
-                    close_camera()
         finally:
-            if touch_visualizer is not None:
-                touch_visualizer.close()
+            try:
+                if keyboard_interface is not None:
+                    keyboard_interface.close()
+            finally:
+                agent.close()
+                env.close()
+                close_robot = getattr(robot_client, "close", None)
+                if close_robot is not None:
+                    close_robot()
+                for camera in camera_clients.values():
+                    close_camera = getattr(camera, "close", None)
+                    if close_camera is not None:
+                        close_camera()
 
 
 if __name__ == "__main__":

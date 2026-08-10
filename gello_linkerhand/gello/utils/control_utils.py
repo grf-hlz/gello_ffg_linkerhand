@@ -163,6 +163,18 @@ class SaveInterface:
                 close_keyboard()
         self._closed = True
 
+    def get_dashboard_status(self) -> Dict[str, Any]:
+        """Return a read-only summary consumed by the Pygame dashboard."""
+
+        return {
+            "recorder_mode": "closed"
+            if self._closed
+            else ("recording" if self.save_path is not None else "idle"),
+            "episode_index": None,
+            "completed_episodes": None,
+            "recorded_frames": None,
+        }
+
 
 # === 维度约定（与 URWithHandRobot / CombinedArmHandAgent 严格一致）===
 # observation.state / action 共 12 维：
@@ -736,6 +748,46 @@ class LeRobotSaveInterface:
         self._episode_pending_decision = False
         self._reset_recording_diagnostics()
 
+    def get_dashboard_status(self) -> Dict[str, Any]:
+        """Expose recorder progress without giving the GUI mutation access."""
+
+        dataset = getattr(self, "dataset", None)
+        completed = int(getattr(dataset, "num_episodes", 0))
+        if self._closed:
+            mode = "closed"
+        elif self._episode_pending_decision:
+            mode = "review"
+        elif self.is_recording:
+            mode = "recording"
+        else:
+            mode = "idle"
+        return {
+            "recorder_mode": mode,
+            "episode_index": completed + 1,
+            "completed_episodes": completed,
+            "recorded_frames": int(self._recorded_frame_count),
+            "target_fps": int(getattr(self, "fps", 0)),
+            "task_name": str(getattr(self, "task_name", "Teleoperation")),
+        }
+
+    def _show_dashboard_notice(self, message: str) -> None:
+        show_notice = getattr(
+            getattr(self, "kb_interface", None),
+            "show_notice",
+            None,
+        )
+        if callable(show_notice):
+            show_notice(message)
+
+    def _clear_dashboard_notice(self) -> None:
+        clear_notice = getattr(
+            getattr(self, "kb_interface", None),
+            "clear_notice",
+            None,
+        )
+        if callable(clear_notice):
+            clear_notice()
+
     def update(
         self,
         obs: Dict[str, Any],
@@ -857,7 +909,11 @@ class LeRobotSaveInterface:
 
         elif state == "keep_episode" and self._episode_pending_decision:
             print("[LeRobot] ⏹️ 保留当前 Episode (编码视频中)...")
-            completed_episodes = self._save_current_episode()
+            self._show_dashboard_notice("K · ENCODING AND SAVING EPISODE…")
+            try:
+                completed_episodes = self._save_current_episode()
+            finally:
+                self._clear_dashboard_notice()
             self._episode_pending_decision = False
             self._reset_recording_diagnostics()
             print(
@@ -879,6 +935,9 @@ class LeRobotSaveInterface:
         elif state == "quit":
             # Esc 键退出时采用保守策略：录制中或已经按 Q 等待确认的
             # Episode 都自动保留，避免退出事件造成不可恢复的数据丢失。
+            self._show_dashboard_notice(
+                "ESC · FINALIZING DATASET AND EXITING…"
+            )
             if self.is_recording:
                 stopped_monotonic = time.monotonic()
                 print("[LeRobot] ⏹️ 保存当前 Episode (编码视频中)...")
@@ -1012,8 +1071,9 @@ def run_control_loop(
 
     try:
         while True:
+            loop_now = time.monotonic()
             if print_timing:
-                now = time.monotonic()
+                now = loop_now
                 if now >= next_timing_print:
                     num = now - start_time
                     message = f"\rTime passed: {round(num, 2)}          "
@@ -1059,15 +1119,48 @@ def run_control_loop(
 
             # Record the action actually sent to the follower, including pause
             # and homing targets, rather than the raw leader request.
+            result = None
             if save_interface is not None:
                 result = save_interface.update(
                     obs,
                     action,
                     keyboard_state=keyboard_state,
                 )
-                if result == "quit":
-                    break
             elif keyboard_state == "quit":
+                result = "quit"
+
+            render_dashboard = getattr(
+                keyboard_interface,
+                "render",
+                None,
+            )
+            if callable(render_dashboard):
+                if save_interface is None:
+                    recorder_status = {"recorder_mode": "disabled"}
+                    task_name = "Teleoperation"
+                else:
+                    get_status = getattr(
+                        save_interface,
+                        "get_dashboard_status",
+                        None,
+                    )
+                    recorder_status = (
+                        get_status() if callable(get_status) else {}
+                    )
+                    task_name = str(
+                        getattr(save_interface, "task_name", "Teleoperation")
+                    )
+                mode = getattr(arm_safety_controller, "mode", None)
+                arm_mode = getattr(mode, "value", None)
+                render_dashboard(
+                    obs,
+                    recorder_status=recorder_status,
+                    arm_mode=arm_mode,
+                    task_name=task_name,
+                    runtime_seconds=loop_now - start_time,
+                )
+
+            if result == "quit":
                 break
 
             obs = env.step(action)

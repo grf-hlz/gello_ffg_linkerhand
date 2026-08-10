@@ -1,8 +1,10 @@
-"""Lifecycle helper for the read-only ROS 2 matrix-touch visualizer.
+"""Legacy lifecycle helper for the read-only ROS 2 matrix-touch visualizer.
 
-The teleoperation process runs in a Conda environment that intentionally does
-not import ROS 2 Python packages.  The visualizer therefore runs in its own
-process, with the ROS 2 workspace sourced by a clean Bash shell.
+The formal teleoperation entry point now renders matrix touch inside the
+unified Pygame dashboard and no longer imports or starts this helper.  It is
+retained only for compatibility with standalone SDK diagnostics.  Such legacy
+diagnostics run in their own process because the Conda teleoperation process
+intentionally does not import ROS 2 Python packages.
 """
 
 from __future__ import annotations

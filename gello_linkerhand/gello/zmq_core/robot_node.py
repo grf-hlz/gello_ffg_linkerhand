@@ -46,6 +46,23 @@ class ZMQServerRobot:
                     result = self._robot.get_joint_state()
                 elif method == "command_joint_state":
                     result = self._robot.command_joint_state(**args)
+                elif method == "move_arm_to_joint_state":
+                    move_arm = getattr(self._robot, "move_arm_to_joint_state", None)
+                    if not callable(move_arm):
+                        result = {
+                            "error": "当前 follower 不支持 UR5 启动回位指令"
+                        }
+                    else:
+                        try:
+                            result = move_arm(**args)
+                        except Exception as exc:  # noqa: BLE001
+                            result = {
+                                "error": (
+                                    "UR5 启动回位失败: "
+                                    f"{type(exc).__name__}: {exc}"
+                                )
+                            }
+                            print(result["error"])
                 elif method == "get_observations":
                     result = self._robot.get_observations()
                 else:
@@ -115,7 +132,34 @@ class ZMQClientRobot(Robot):
         send_message = pickle.dumps(request)
         self._socket.send(send_message)
         result = pickle.loads(self._socket.recv())
+        if isinstance(result, dict) and "error" in result:
+            raise RuntimeError(result["error"])
         return result
+
+    def move_arm_to_joint_state(
+        self,
+        joint_state: np.ndarray,
+        speed_rad_s: float = 0.5,
+        acceleration_rad_s2: float = 1.0,
+    ) -> np.ndarray:
+        """Request a blocking UR-only startup move from the follower."""
+
+        request = {
+            "method": "move_arm_to_joint_state",
+            "args": {
+                "joint_state": np.asarray(joint_state, dtype=np.float64),
+                "speed_rad_s": float(speed_rad_s),
+                "acceleration_rad_s2": float(acceleration_rad_s2),
+            },
+        }
+        self._socket.send(pickle.dumps(request))
+        result = pickle.loads(self._socket.recv())
+        if isinstance(result, dict) and "error" in result:
+            raise RuntimeError(result["error"])
+        actual = np.asarray(result, dtype=np.float64).reshape(-1)
+        if actual.shape != (6,) or not np.isfinite(actual).all():
+            raise RuntimeError(f"UR5 启动回位返回非法关节状态: {actual}")
+        return actual
 
     def get_observations(self) -> Dict[str, np.ndarray]:
         """Get the current observations of the leader robot.

@@ -1,6 +1,6 @@
 # UR5-CB3 + Linker Hand O6 + FFG（ROS 2 双工作区）融合集成说明
 
-> 更新时间：2026-08-05
+> 更新时间：2026-08-10
 > 适用目录：`gello_linkerhand/`、`ros2_hand_ws/`、`ros2_ffg_ws/`  
 > 运行平台：Ubuntu + ROS 2 Jazzy + Conda `gello_ffg_linkerhand`
 
@@ -18,7 +18,13 @@
 
 > **2026-08-03 LeRobot v3 Episode 确认与批次保存：** `Q` 只结束当前 Episode、输出该条轨迹的墙钟采集诊断，并把它留在尚未提交的 buffer；随后按 `K` 才保留、编码并加入当前批次，按 `D` 则只删除这条未提交轨迹，不影响历史 Episode。writer 在按 `K` 后仍保持打开，同一次程序运行内的后续 Episode 会按 v3 规则合并进当前 Parquet/MP4；`Esc` 或正常 `Ctrl+C` 才统一 `finalize()` 整批数据。以后用同一 `repo_id` 启动时，程序会在原数据集目录和下一个 Episode 序号上继续追加。
 
-> **2026-08-03 右手矩阵触觉可视化：** 采集命令增加默认关闭的 `--touch-visualizer`。显式传入后，主控会在隔离且较低优先级的 ROS 2 子进程中只启动 `pressure_diagram`：左侧显示右手五指压力波形，右侧显示五个 O6 `10×4` 热力图；窗口只订阅触觉 topic，不发布关节命令，也不会启动 `gui_control.launch.py`。退出遥操时会同步关闭整个可视化进程组。
+> **2026-08-09 统一遥操仪表盘：** 原来分离的 Pygame 键盘窗口与 ROS/Qt `pressure_diagram` 已在正式主控中收敛为一个可缩放 Pygame 大窗口。窗口直接显示同一份 `RobotEnv` 观测中的 wrist、base、五指 O6 `10×4` 触觉矩阵，并在顶部显示 Episode、录制/待确认状态、GELLO/UR5 跟随/暂停/回位状态、任务名和运行时间；底部按当前状态高亮 `S/Q/K/D/Space/Esc`。正式流程不再启动额外 Qt/ROS 可视化子进程；旧 `--touch-visualizer` 参数仅为命令兼容保留。
+
+> **2026-08-10 GELLO 端口更新：** 当前 GELLO FTDI 固定路径改为 `/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0`；本文所有当前启动、校准、授权和排障命令均已同步。历史故障记录中的旧序列号 `FTBTJFYI` 仅作为当时日志证据保留。
+
+> **2026-08-10 Pygame 性能隔离修复：** 首版统一仪表盘把默认 `1600×960` 的两路图像缩放、200 个触觉单元绘制和 `display.flip()` 同步放在控制主循环中；现场一条 `43.207 s` Episode 因此降到 `28.613 fps`、错过 `59` 点（`4.552%`）。当前版本已把唯一 Pygame 窗口迁移到独立、低优先级的 `spawn` 渲染进程；主循环只通过共享内存非阻塞发布最新 wrist/base/touch 快照，锁忙时仅丢弃该次 GUI 更新，绝不等待绘制。按键经小队列回传，`S/Q/K/D/Esc/Space` 语义不变；退出时会打印主循环最慢快照发布耗时和仅属于可视化的丢弃次数。离线隔离测试后又完成两条 30 fps 实机 Episode：分别为 `56.497 s / 1682 帧 / 29.759 fps / 0.767%` 和 `55.098 s / 1640 帧 / 29.763 fps / 0.786%`，最大相邻帧间隔分别为 `42.686 / 42.732 ms`；合计错过 `26/3348` 个采样点（约 `0.777%`），已恢复到改造前 `<1%` 的验收基线。
+
+> **2026-08-10 UR5 启动自动回位：** 显式传入 `--start-joints` 后，主控连接 follower 的第一条硬件指令就是仅针对 UR5 六轴的阻塞式 `moveJ`；默认以 `0.5 rad/s`、`1.0 rad/s²` 的中等速度移动到指定初始关节位，并在最大误差不超过 `0.03 rad` 后才继续初始化相机、GELLO、FFG 和数据集并检查 O6 状态。O6 在该阶段不会收到动作。新 RPC 位于 follower 服务中，更新代码后必须先重启 Terminal 5 的 `launch_nodes.py`。
 
 > **2026-08-05 30 fps 漏帧诊断与优化闭环：** 先用每条 Episode 的单调时钟计数确认原链路实测只有 `19.493 fps`、漏点 `34.752%`；随后依次将两路 PNG 改为 8 线程异步写入、两路相机/机器人并行读取、相机服务后台连续采集最新帧、ZMQ v2 透传 RealSense `frame_number`、重复帧轻量响应、正式链路 RGB-only、双相机新帧门控，并把终端计时刷新限制为 2 Hz。最终三次实测为 `29.752 / 29.795 / 29.787 fps`，综合漏点约 `0.64%`，最大相邻帧间隔约 `42.4 ms`；原来约 `66.9 ms` 的整周期停顿已消除，严重漏帧问题已解决，剩余为操作系统/双相机相位造成的轻微调度抖动。
 
@@ -65,6 +71,7 @@
 6. **触觉不允许静默失效**：启用触觉采集时，开始录制前必须收到新鲜、shape 正确的矩阵；录制中矩阵中断会丢弃当前未完成 Episode。
 7. **逐条确认、批内合并、批末固化**：按 `Q` 停止当前 Episode 并显示诊断，按 `K` 才加入仍然打开的采集批次，按 `D` 只删除当前未提交 Episode；后续保留的 Episode 复用当前 Parquet/MP4，按 `Esc` 或正常 `Ctrl+C` 时才统一 `finalize()`。
 8. **UR5 运动与录制状态解耦**：`Q` 只结束当前 Episode，不自动改变 UR5 运动状态；GELLO 夹爪负责暂停/安全回位后恢复，`Space` 是全局回位并保持暂停命令。
+9. **可视化只读、单窗口且进程隔离**：独立 Pygame 进程只消费控制循环已经取得的 wrist/base RGB、矩阵触觉和状态摘要，不打开相机、不导入 ROS、不发布命令，也不改变 LeRobot 数据 schema；GUI 跟不上时只丢可视化更新，不能阻塞控制或采样。
 
 ### 0.4 控制流与数据流
 
@@ -97,7 +104,16 @@ ROS 2                /gello/right_hand_control_cmd → O6 驱动 → can0
   /cb_right_hand_matrix_touch_mass 仅用于诊断，不写入数据集
 
 相机分支
-  D415(wrist :5000) + D435(base :5001) → RobotEnv → LeRobot v3.0
+  D415(wrist :5000) + D435(base :5001) → RobotEnv ┬→ LeRobot v3.0
+                                                    └→ 非阻塞共享内存快照
+                                                               ↓
+                                                    独立 Pygame 仪表盘进程
+
+可视化分支（只读、进程隔离）
+  RobotEnv 的 wrist_rgb / base_rgb / hand_touch / readiness
+       + LeRobot Episode 状态 + ArmSafetyController.mode
+       → 共享内存/状态队列 → 单一 Pygame 窗口（相机、触觉、状态）
+       ← 非阻塞按键队列 ← S/Q/K/D/Space/Esc
 ```
 
 ### 0.5 动作、状态与触觉维度
@@ -143,19 +159,22 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 本轮还只读确认了 UR Dashboard 状态为 `RUNNING`、安全模式为 `NORMAL`、程序处于运行状态。发生停机时 UR follower 的 6001 请求和 RTDE 状态仍正常，因此不能把 GELLO USB 断链误判为 UR 网络断开。
 
-### 0.7 2026-08-03～08-05 两项新增功能闭环
+### 0.7 2026-08-03～08-10 可视化与采集闭环
 
-#### 0.7.1 自动打开右手触觉波形与 `10×4` 热力图
+#### 0.7.1 wrist、base、触觉和操作状态统一仪表盘
 
-这项功能不是把 `gui_control.launch.py` 塞进采集进程，而是复用 SDK 中只读的 `pressure_diagram`，并为采集场景补上一层安全的进程管理：
+正式遥操现在只打开一个 Pygame 大窗口，不再让操作者在键盘控制窗和触觉 Qt 窗之间切换焦点：
 
-1. `run_teleop_linkerhand.py` 增加布尔参数 `--touch-visualizer`，默认值为 `False`。只有同时启用 `--use-save-interface`、触觉采集且不是 mock 时才尝试启动，因此只传 `--use-save-interface` 不会弹窗；
-2. 新增 `gello/utils/touch_visualizer.py`，从当前仓库自动寻找 `ros2_hand_ws/install/setup.bash`，清除 Conda 的 Python/Qt 路径后再启动系统 ROS 2，避免 Conda Python 3.11 与 ROS 2 Jazzy Python 3.12、Qt 插件互相污染；
-3. 子进程实际执行 `nice -n 5 ros2 launch pressure_diagram pressure_diagram.launch.py hand_type:=right`，使用独立进程组。窗口启动失败只给出告警，不会绕过触觉 readiness 检查，也不会中断遥操；主控退出时依次用 `SIGINT / SIGTERM / SIGKILL` 有界关闭整个进程组；
-4. `pressure_diagram.launch.py` 增加 `hand_type` 参数并默认右手；GUI 默认订阅 `/cb_right_hand_matrix_touch_mass` 和 `/cb_right_hand_matrix_touch`，左侧绘制五指合值波形，右侧按真实二维 shape 绘制五个热力图，O6 初始布局由旧的 `12×6` 改为 `10×4`；
-5. GUI 的 QoS 队列缩小为 5，只显示最新触觉；Qt/ROS spin 从 1 ms 空轮询调整为 5 ms，降低额外 CPU 负载。该节点没有控制 publisher，所以不会与 FFG/O6 遥操抢夺灵巧手命令源。
+1. `gello/data_utils/teleop_dashboard.py` 创建默认 `1600×960`、可拖拽缩放的深色仪表盘；上半区并排等宽显示 `WRIST` 与 `BASE`，图像按原始宽高比缩放并保留黑边，不拉伸相机画面；每个面板还显示真实 `frame_number`、缓存年龄和新鲜度颜色；
+2. 下半区 `TACTILE MATRIX` 直接读取 `hand_touch`，按 thumb/index/middle/ring/little 展开五个真实 `10×4` 热力图。每指同步显示峰值、40 个 taxel 的总和及平均压力条，右上角显示触觉 `LIVE/NO SIGNAL`、age 和全局 peak；颜色固定按原始 0～255 映射，不会改变入库数值；
+3. 顶部右侧显示“当前/下一 Episode 编号、已保留条数、当前 Episode 帧数、READY/RECORDING/REVIEW、FOLLOWING/PAUSED/HOMING/SYNCING、任务名和运行时间”。按 `K` 或 `Esc` 进入耗时的视频编码/finalize 时，主进程通过命令队列通知独立窗口覆盖显示正在保存；即使主进程正在编码，窗口仍能自行刷新；
+4. 底部始终列出 `S/Q/K/D/Space/Esc`，并根据待机、录制、待确认状态只高亮当前有意义的采集操作；右侧显示最近按键和距今时间。Pygame 子进程收集按键并通过小队列回传给 `KBReset`，点击窗口关闭按钮与按 `Esc` 使用同一安全退出路径；
+5. 首版统一窗口曾在 100 Hz 控制主循环中同步缩放、绘制和 `display.flip()`；默认 `1600×960 @ 30 Hz` 离线单次完整重绘约 `5.81 ms`，现场导致一条 Episode 错过 `4.552%`。当前 `TeleopDashboardProcess` 使用独立 `spawn` 进程拥有全部 SDL/Pygame 操作，并将 nice 值增加 5（降低调度优先级）；主进程不再执行任何绘制；
+6. wrist、base 和 touch 使用固定大小共享缓冲区，状态/提示/按键使用小队列。主进程按 `--dashboard-fps` 最多发布同频快照，并以非阻塞方式尝试共享区锁；若渲染进程正读取，立刻丢弃这次可视化更新而不是等待。该丢弃不会改变控制频率、录制 fps、数据 schema、视频内容或 LeRobot 帧数；
+7. `keyboard_interface.py` 仍是唯一键盘状态机，`control_utils.py` 只向 GUI 暴露只读状态摘要；窗口异常会让遥操安全停止，但保存提示本身采用 fail-soft，不能阻止 `K/Esc` 编码或数据集 `finalize()`。正常退出会打印主循环最慢共享快照发布耗时和 GUI 更新丢弃次数，后者不是采集漏帧；
+8. `run_teleop_linkerhand.py` 不再 source ROS 2 workspace，也不再启动 `pressure_diagram`。触觉数据继续沿原有 ROS 2/ZMQ bridge 进入 `RobotEnv`，因此可视化和 LeRobot 读取的是同一份观测值；`hand_touch_ready` 的录制保护与 GUI 是否成功绘制仍彼此独立。
 
-因此，触觉窗口与采集主控是“同一生命周期、不同 Python 环境、只读订阅”的关系。需要窗口时显式加入 `--touch-visualizer`；不需要、无桌面或做性能对照时删掉该参数即可。
+旧 `--touch-visualizer` 与 `--touch-visualizer-setup` 暂时保留以兼容历史启动脚本；传入时只打印迁移提示，不会再打开第二个窗口。正式命令应删除这两个参数。
 
 #### 0.7.2 Episode 漏帧判断、性能修复与 `K/D` 二次确认
 
@@ -167,12 +186,13 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
                          └──D──> 清理当前 buffer/临时图片 ──> 待机
 ```
 
-具体实现分为四层：
+具体实现分为五层：
 
 1. **只读时序诊断**：录制使用 `time.monotonic()` 保存开始时间、每个实际入库帧时间、理想 30 fps 截止点、跨过的截止点数量、最大调度延迟和最大相邻帧间隔。按 `Q` 后只统计当前 Episode，输出墙钟时长、有效墙钟帧率和漏点比例；诊断字段不写入数据集，不改变 LeRobot 的 `fps/timestamp`，也不会复制旧帧补齐；
 2. **非阻塞 K/D 状态机**：`keyboard_interface.py` 在 `Q` 后进入橙色待确认状态。`K` 等待异步图片队列完成后调用 `save_episode()`，但保持 writer 打开以继续当前批次；`D` 只清空尚未提交的 Episode buffer 与临时 PNG，不回滚、不改写历史 Parquet/MP4。等待确认时遥操仍运行但禁止再次按 `S`；若直接 `Esc` 或正常 `Ctrl+C`，按防丢数据策略自动保留；
 3. **按诊断结果逐步消除瓶颈**：首次实测 `18.878 s / 368 帧 / 19.493 fps / 34.752%`，定位到主线程同步压缩两张 PNG 平均约需 `47.250 ms`，于是改为默认 8 个图片写入线程；随后将 wrist/base 相机读取放到固定线程并与 follower 并行。剩余约 `1.15%～1.76%` 漏点和 `66.9 ms` 间隔进一步定位为请求驱动相机卡在 30 Hz 边界，于是改为相机后台连续采集单帧缓存、ZMQ v2 立即读取最新帧、缓存未变化不重传图像、正式主控只传 RGB，并以两台 RealSense 的真实 `frame_number` 同时前进作为 `add_frame()` 条件；终端 `Time passed` 也限制为 2 Hz；
 4. **实机闭环结果**：同一套 30 fps 配置连续三次得到 `486/543/674` 帧，有效帧率 `29.752/29.795/29.787 fps`，漏点 `0.816%/0.549%/0.590%`，综合约 `0.64%`；最大相邻间隔 `42.417 ms`，不再出现接近两个周期的 `66.9 ms` 停顿。当前建议保留标准为漏点率 `<1%`、有效帧率 `≥29.5 fps`、最大相邻间隔 `<50 ms`；超过 `2%`、重新接近 `66.7 ms` 或触觉接触瞬间明显卡顿时按 `D` 重采。
+5. **异步仪表盘实机复测**：统一窗口迁移到独立渲染进程后，两条 Episode 分别得到 `1682/1640` 帧，有效帧率 `29.759/29.763 fps`，漏点 `0.767%/0.786%`，最大相邻帧间隔 `42.686/42.732 ms`；两条合计错过 `26/3348` 个采样点（约 `0.777%`），三项指标均通过上述保留标准，确认统一可视化不再造成此前 `4.552%` 的性能回退。
 
 这里所说“解决漏帧”是指已经消除原来由同步写图和请求驱动相机造成的严重、可复现漏帧；诊断仍故意采用严格标准，只要跨过一个理想采样点就会计数，因此操作系统调度和两台非硬同步相机造成的少量亚百分比抖动仍会如实显示，而不会被隐藏成虚假的 30 fps。
 
@@ -260,7 +280,7 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 #### 10. `gello/utils/control_utils.py`、`gello/env.py`、`gello/utils/arm_safety.py`
 
-- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；修复中断后的同名 `repo_id` 追加；为每条 Episode 增加真实墙钟采集诊断；将两路 PNG 改为异步写盘，将相机改成后台持续采集并用真实帧号阻止重复画面入库；增加 UR5 暂停、回安全姿态和平滑恢复的状态机。
+- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；修复中断后的同名 `repo_id` 追加；为每条 Episode 增加真实墙钟采集诊断；将两路 PNG 改为异步写盘，将相机改成后台持续采集并用真实帧号阻止重复画面入库；增加 UR5 暂停、回安全姿态和平滑恢复的状态机，并向统一仪表盘提供只读状态摘要。
 - **Why**：旧夹爪/旧触觉 schema 不能混写；同时 LeRobot v3 的 writer 需要在整批采集结束时显式 `finalize()`，否则 Parquet 可能缺少 footer，但每条 Episode 都提前 `finalize()` 又会破坏批内文件合并。原实现还在采集主线程内同步压缩两张 PNG，并让 30 fps 录制逐次阻塞等待恰好 30 Hz 的两路相机，完全没有调度余量。机械臂暂停与恢复也不能直接在高频循环中瞬间切换目标。
 - **How**：
   - `TOUCH_NAMES=[finger,row,column]` 声明三个轴，五指语义顺序固定为拇、食、中、无名、小；
@@ -275,6 +295,7 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
   - 追加已有数据集前核对 fps、dtype、shape 和 names；
   - 同一 `repo_id` 使用进程级文件锁，第二个采集进程会明确拒绝启动，避免并发写坏数据；
   - 按 `Q` 只停止采样、输出当前 Episode 诊断并进入非阻塞确认状态；按 `K` 才执行 `save_episode()`，按 `D` 则清空当前 buffer 和临时图片，历史数据不受影响；确认前禁止按 `S` 开始下一条；
+  - `get_dashboard_status()` 只返回 recorder mode、当前/下一 Episode、已保留条数、帧数、目标 fps 和任务名，不把 dataset 或 buffer 暴露给 GUI；`K`/`Esc` 编码期间通过共享键盘接口显示阻塞操作遮罩；
   - 按 `K` 保存后保持当前 writer 打开，同一程序批次内的 Episode 按 LeRobot v3 容量阈值自动合并到当前 Parquet 和两路 MP4；
   - 按 `Esc` 或正常 `Ctrl+C` 时统一关闭 writer 并 `finalize()`；以后以同一 `repo_id` 重启时仍打开原数据集目录，从下一个 Episode 继续，新批次使用目录内的下一个物理文件而不覆盖旧批次；
   - 若退出时 Episode 尚未完成，删除其临时图片并清空 buffer；如果上次只留下明确的 `total_episodes=0` 且 `total_frames=0` 半成品，则只清理该零帧目录并在相同路径原地恢复，不改名、不创建 `.incomplete-*`；
@@ -283,18 +304,26 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 #### 11. `experiments/run_teleop_linkerhand.py`
 
-- **What**：融合遥操和采集主入口；增加 FFG、O6 状态及 `matrix_touch` 启动检查、分阶段启动日志、起始对齐保护、GELLO 夹爪安全按钮、全局空格回位和统一关闭流程。
+- **What**：融合遥操和采集主入口；增加 UR5 启动自动回位、FFG/O6 状态及 `matrix_touch` 启动检查、分阶段启动日志、GELLO 起始对齐保护、GELLO 夹爪安全按钮、全局空格回位、统一 Pygame 仪表盘和统一关闭流程。
 - **Why**：任何一路仍是默认值时开始采集，都会产生看似合法但实际错误的数据；结束 Episode 后调整桌面时，UR5 也必须能与 GELLO 解耦并保持，而恢复时不能突然追赶主臂。
 - **How**：
   - 纯遥操只要求 FFG + O6 状态；启用保存且未指定 `--no-touch` 时，再要求 `hand_touch_ready`；
   - 正式遥操相机客户端使用最新缓存模式且只请求 RGB；depth 仍可供旧客户端/相机诊断使用，但不再序列化到采集主控；
-  - 依次打印“ROS 2 输入就绪”“读取两路相机与 follower 初始观测”“校验 12 维控制链路”“机械臂移动到 GELLO 起始位姿”，便于定位卡在哪一层；
-  - 机械臂起始检查只作用于前六维，最大允许偏差为 `0.5 rad`；插值步数使用 `ceil(max_error / 0.01)`，每步不超过 `0.01 rad`，并排除重复发送起点；
+  - 显式传入 `--start-joints` 时，连接 follower 后立即发送专用 `move_arm_to_joint_state` RPC；follower 只调用 UR RTDE `moveJ`，不等待或命令 O6，也不先创建相机、GELLO、FFG 和数据集客户端；
+  - 启动 `moveJ` 默认速度 `0.5 rad/s`、加速度 `1.0 rad/s²`，可分别用 `--startup-arm-speed-rad-s` 和 `--startup-arm-acceleration-rad-s2` 调整；CLI 将上限限制为 `1.0 rad/s` 和 `2.0 rad/s²`，最终最大关节误差超过 `0.03 rad` 就停止启动；
+  - UR5 到位后依次打印“ROS 2 输入就绪”“读取两路相机与 follower 初始观测”“校验 12 维控制链路”“校验并微调 UR5 与 GELLO 起始目标”，便于定位卡在哪一层；
+  - GELLO 起始检查只作用于前六维，最大允许偏差为 `0.5 rad`；插值步数使用 `ceil(max_error / 0.01)`，每步不超过 `0.01 rad`，并排除重复发送起点；
   - GELLO 夹爪首按时锁住 UR5 当前六关节；再次按下时先限速回到 `[0, -1.57, 1.57, -1.57, -1.57, 0]`，到位后再限速衔接 GELLO 当前目标并恢复直接跟随；
   - `Space` 优先级最高：无论正在跟随、暂停、回位、衔接还是录制，都会改为回上述安全姿态并在到位后保持暂停；自动运动过程中再次按 GELLO 夹爪会立即取消自动过程并原地暂停；
-  - 需要触觉可视化时，采集命令显式传入 `--touch-visualizer`；主控会在隔离的 ROS 2 子进程中启动右手 `pressure_diagram`，该窗口只订阅矩阵触觉，不会启动以 30 Hz 发布关节命令的 `gui_control`，主控退出时会同步关闭；
-  - 触觉可视化默认关闭；未传 `--touch-visualizer` 时不启动窗口。缺少桌面会话、ROS 2 workspace 或 Qt 依赖时只打印明确告警，触觉 readiness 与录制中断保护仍由采集主流程独立执行；
+  - Pygame 键盘接口启动时用 `spawn` 创建独立仪表盘进程；控制循环传入最新 `obs`、LeRobot 状态摘要和 `ArmSafetyController.mode` 时只执行限频、非阻塞的共享快照发布，不再调用任何绘制 API；
+  - 正式入口不再调用 `TouchVisualizerProcess` 或启动 `pressure_diagram`。旧 `--touch-visualizer` / `--touch-visualizer-setup` 只用于兼容历史命令并打印弃用提示；
   - 异常时打印 `[run_teleop] ❌ 遥操已安全停止` 并向上抛出，`finally` 关闭 leader、follower 的 ZMQ 客户端和全部相机客户端；Terminal 5 的 follower 服务仍按停止顺序单独退出。
+
+#### 11.1 `gello/data_utils/teleop_dashboard.py`、`gello/data_utils/keyboard_interface.py`
+
+- **What**：把原来只显示纯色的 `800×800` 键盘窗口升级为默认 `1600×960` 的可缩放多面板仪表盘，同时保持原 `KBReset.update()` 状态机和按键返回值兼容；2026-08-10 又将整套 Pygame/SDL 绘制迁移到独立低优先级进程。
+- **Why**：分离的 Pygame 与 Qt 窗口会争抢键盘焦点，操作者也无法在同一视线内同时确认相机方向、触觉接触、Episode 和 UR5/GELLO 安全状态；但首版统一窗口同步占用控制主线程，现场把一条 30 fps Episode 降到 `28.613 fps / 4.552%` 漏点，因此“单窗口”和“采样关键路径隔离”必须同时满足。
+- **How**：`TeleopDashboard` 保留为纯渲染器，`TeleopDashboardProcess` 通过 `spawn` 独占 Pygame；两张 `(480,640,3)` RGB 和 `(5,10,4)` touch 使用 multiprocessing 共享缓冲区，生产者只做非阻塞锁尝试，冲突就丢 GUI 更新；状态、保存遮罩和按键走有界小队列。相机仍按宽高比 letterbox，触觉仍显示五指 heatmap/统计；窗口关闭转成 `Esc`，子进程异常会触发主控安全停止，提示绘制失败则不阻断数据保存。正常关闭打印最大快照发布耗时和可视化丢弃数，便于现场确认隔离效果。
 
 #### 12. `experiments/launch_nodes.py`
 
@@ -316,9 +345,9 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 - **Why**：无硬件也要验证协议 v3、三维恢复、readiness 和跨 ROS/Conda 边界的数据顺序。
 - **How**：Conda 测试直接验证 ZMQ 双向通信；系统 Python 测试创建临时 ROS 节点发布五指 JSON，并确认 Wrapper 收到的 shape 和 200 个值完全一致。
 
-#### 15. `tests/test_camera_background_protocol.py`、`tests/test_lerobot_schema.py`、`tests/test_lerobot_append.py`、`tests/test_lerobot_recording_diagnostics.py`、`tests/test_robot_env_parallel_cameras.py`、`tests/test_arm_safety.py`
+#### 15. `tests/test_camera_background_protocol.py`、`tests/test_lerobot_schema.py`、`tests/test_lerobot_append.py`、`tests/test_lerobot_recording_diagnostics.py`、`tests/test_robot_env_parallel_cameras.py`、`tests/test_arm_safety.py`、`tests/test_teleop_dashboard.py`
 
-- **What**：使用已安装的 `lerobot` 创建临时 v3 数据集，并用本地 ZMQ 假相机验证后台采集、帧元数据、RGB-only、重复帧门控、schema、同批 Episode 文件合并、原目录续采、0 Episode 中断恢复、墙钟采集诊断，以及纯 NumPy 的 UR5 安全状态机。
+- **What**：使用已安装的 `lerobot` 创建临时 v3 数据集，并用本地 ZMQ 假相机验证后台采集、帧元数据、RGB-only、重复帧门控、schema、同批 Episode 文件合并、原目录续采、0 Episode 中断恢复、墙钟采集诊断、纯 NumPy 的 UR5 安全状态机，以及 dummy SDL 下的统一仪表盘完整渲染、缩放、独立进程生命周期、共享快照和按键回传。
 - **Why**：schema 与中断恢复不能只靠静态字典推测；暂停、回位、恢复过程也必须证明单周期关节变化受限且不会修改 O6 action。
 - **How**：确认 12/12/`(5,10,4)`、轴 names、两路 480×640×3 视频和 30 fps；验证无客户端请求时相机仍抓帧、重复轮询复用客户端缓存、RGB-only 不返回 depth、旧协议仍等待并返回新 RGB+depth、元数据正确进入 `RobotEnv`、相同双相机帧号不会写入且缺元数据拒绝开始；验证 2 Hz 终端刷新、默认 8 线程异步写图及安全关闭；实际编码并验证同批合并、原目录续采、K/D、零帧恢复、同名并发拒绝；覆盖墙钟漏点判断、UR5 安全状态机和 GELLO 通信保护。
 
@@ -349,7 +378,7 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 ### A.5 ROS 2 工作区与删除项
 
-矩阵采集与 CAN 链路**没有改写** `linker_hand_sdk` 驱动或 `ros2_ffg_ws`：现有驱动已根据 `touch_type` 从 O6 读取五指矩阵并发布 `/cb_right_hand_matrix_touch`，融合层订阅并严格校验该 topic 即可，无需再创建 SDK/CAN 连接。采集联动只调整了同一工作区内的只读 `pressure_diagram`，让它默认选择右手并正确显示 O6 的 `10×4` 矩阵。
+矩阵采集与 CAN 链路**没有改写** `linker_hand_sdk` 驱动或 `ros2_ffg_ws`：现有驱动已根据 `touch_type` 从 O6 读取五指矩阵并发布 `/cb_right_hand_matrix_touch`，融合层订阅并严格校验该 topic 即可，无需再创建 SDK/CAN 连接。统一仪表盘只读取 bridge 已经送入 Conda `RobotEnv` 的 `(5,10,4)` 矩阵，不在 ROS 2 工作区增加节点、订阅者或控制 publisher。
 
 | 删除项 | 删除原因 | 当前替代 |
 |---|---|---|
@@ -375,7 +404,7 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 ### B.2 Conda `gello_ffg_linkerhand`
 
-当前机器已核对的核心包包括：Python 3.11、`lerobot 0.4.4`、`torch 2.8.0`、`ur_rtde 1.6.3`、`pyrealsense2` 和 `pyzmq`。
+当前机器已核对的核心包包括：Python 3.11、`lerobot 0.4.4`、`torch 2.8.0`、`ur_rtde 1.6.3`、`pyrealsense2`、`pyzmq` 和 `pygame 2.6.1`。
 
 先只安装本项目本身，不重新解析整套依赖：
 
@@ -388,13 +417,13 @@ python -m pip install -e . --no-deps
 检查核心 import：
 
 ```bash
-python -c "import lerobot, torch, zmq, pyrealsense2, rtde_control; print(lerobot.__version__)"
+python -c "import lerobot, pygame, torch, zmq, pyrealsense2, rtde_control; print(lerobot.__version__, pygame.version.ver)"
 ```
 
 只有确实缺包时再补对应项：
 
 ```bash
-python -m pip install "lerobot==0.4.4" pyzmq ur-rtde pyrealsense2 torch
+python -m pip install "lerobot==0.4.4" pygame pyzmq ur-rtde pyrealsense2 torch
 ```
 
 Conda 环境不需要 `rclpy`、`python-can`、`python-can-candle`，因为 CAN 已移交给 ROS 2 工作区。
@@ -416,11 +445,7 @@ sudo apt update
 sudo apt install -y can-utils python3-can python3-zmq python3-numpy python3-yaml python3-serial python3-pexpect
 ```
 
-采集程序使用 `--touch-visualizer` 打开矩阵触觉波形图和热力图时，还需要系统 Python 的 Qt 依赖：
-
-```bash
-sudo apt install -y python3-pyqt5 python3-pyqtgraph
-```
+当前正式采集可视化完全运行在 Conda Pygame 中，**不再需要**为主控安装系统 Python 的 PyQt5/pyqtgraph，也不再从 Conda 主控 source `ros2_hand_ws/install/setup.bash`。ROS 2 工作区自带的 `pressure_diagram` 只作为独立 SDK 调试工具保留，不属于正式启动流程。
 
 FFG 的 Python 依赖在 `ros2_ffg_ws/src/requirements.txt`。先检查现有环境；缺失时再安装：
 
@@ -489,10 +514,10 @@ ls -l /dev/serial/by-id/
 
 ```bash
 sudo chmod 666 /dev/ttyUSB0
-sudo chmod 666 /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+sudo chmod 666 /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0
 ```
 
-GELLO 正式命令始终使用 `/dev/serial/by-id/...FTBTJFYI...`，不要固定写 `/dev/ttyUSB1` 或 `/dev/ttyUSB2`。FTDI 重插后内核编号会变化，但 `by-id` 软链接会跟随新编号。
+GELLO 正式命令始终使用 `/dev/serial/by-id/...FTAOEW7T...`，不要固定写 `/dev/ttyUSB1` 或 `/dev/ttyUSB2`。FTDI 重插后内核编号会变化，但 `by-id` 软链接会跟随新编号。
 
 CAN 在启动 O6 前由 `scripts/setup_can.sh` 拉起。任何 `.env` 或 SDK 配置中都不需要保存 sudo 密码。
 
@@ -574,7 +599,7 @@ journalctl -kf | rg --line-buffered 'FTDI|disconnect|reset|-71|usb'
 | 设备 | 当前参数 |
 |---|---|
 | UR5-CB3 | `192.168.12.111` |
-| GELLO | `/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0` |
+| GELLO | `/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0` |
 | FFG 右手接收器 | `/dev/ttyUSB0` |
 
 ### C.1 第一次启动前确认设备
@@ -723,7 +748,7 @@ python experiments/launch_nodes.py \
 如果还没有完成 B.5 的 `dialout` 永久配置，先给 GELLO 串口临时读写权限；每次设备重插或重启后若权限恢复，需要重新执行：
 
 ```bash
-sudo chmod 666 /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+sudo chmod 666 /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0
 ```
 
 更推荐长期把当前用户加入 `dialout`；`chmod 666` 只作为当前会话的临时启动步骤。
@@ -746,7 +771,7 @@ cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
 python scripts/gello_get_offset.py \
   --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
   --joint-signs 1 1 -1 1 1 1 \
-  --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+  --port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0 \
   --no-gripper
 ```
 
@@ -776,17 +801,18 @@ joint_signs = (1, 1, -1, 1, 1, 1)
 
 #### UR5 起始姿态的真实逻辑
 
-遥操主控代码的 `start_joints` 默认值是 `None`，所以它**不会默认命令 UR5 去到** `[0, -1.57, 1.57, -1.57, -1.57, 0]`。
+遥操主控代码的 `start_joints` 默认值仍是 `None`，所以未传该参数时不会擅自移动 UR5。下面的正式命令显式传入六个值后，`--start-joints` 同时承担“UR5 启动目标”和“GELLO 多圈角度解包参考”两个用途。
 
 启动时实际发生的是：
 
-1. follower 先读取 UR5 当前真实关节位置；
-2. 主控读取 GELLO 当前输出的六关节目标；
-3. 若任一关节差值大于 `0.5 rad`，程序拒绝启动并要求重新摆位；
-4. 若差值在阈值内，程序从 UR5 当前姿态渐进插值到 **GELLO 当前姿态**；步数为 `ceil(max_error / 0.01)`，所以每个关节每步变化不超过 `0.01 rad`；
-5. 所以 UR 最终跟随的是启动瞬间的 GELLO 姿态，并不是代码中硬编码的固定 home pose。
+1. 参数解析先校验 `--start-joints` 恰好为六个有限值，并校验速度/加速度安全上限；
+2. 主控只创建 follower ZMQ 客户端，发出的第一条硬件请求就是 `move_arm_to_joint_state`；
+3. `URWithHandRobot` 将请求直接交给 UR5，先退出可能残留的 `servoJ` 会话，再执行阻塞式关节空间 `moveJ`；O6 灵巧手不参与也不改变目标；
+4. 默认关节速度为 `0.5 rad/s`（约 `28.6 deg/s`），加速度为 `1.0 rad/s²`；到位后读取 UR5 实际关节角，最大误差必须不超过 `0.03 rad`；
+5. 只有 UR5 到位后，主控才创建 wrist/base、GELLO 和 FFG 客户端，并等待 ROS 2/O6/触觉就绪；
+6. 最后再比较 GELLO 当前目标和 UR5 实际位置：任一关节偏差超过 `0.5 rad` 就拒绝进入遥操，否则以每步不超过 `0.01 rad` 做必要的微调。
 
-建议启动前把 **UR5 和 GELLO 都人工摆到** `[0, -1.57, 1.57, -1.57, -1.57, 0]` 附近，并在主控命令中显式传 `--start-joints`。这个参数用于 GELLO 的 `2π` 角度解包，使其读数落在已知姿态附近；它本身仍不会直接命令 UR5 运动。
+启动前仍应确认 UR5 到目标位姿的整个关节空间路径无人员、桌面、相机线缆和工装障碍，并把 GELLO 摆在对应的已知姿态附近。现在不再要求人工先把 UR5 摆到 home；程序会主动移动它，但这不是碰撞检测，也不能替代示教器急停和现场安全边界。
 
 以上只描述“程序启动时”的起始对齐。进入遥操循环后，GELLO 夹爪第二次按下或 `Space` 会显式命令 UR5 回到该固定姿态；默认回位/衔接限幅为每控制周期每关节 `0.015 rad`，在默认 100 Hz 下理论目标变化上限约 `1.5 rad/s`。可用 `--arm-reset-max-step-rad` 按现场安全条件调整；增大更快，减小更慢。
 
@@ -796,17 +822,21 @@ joint_signs = (1, 1, -1, 1, 1, 1)
 conda activate gello_ffg_linkerhand
 cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
 python experiments/run_teleop_linkerhand.py \
-  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0 \
   --start-joints 0 -1.57 1.57 -1.57 -1.57 0
 ```
 
 纯遥操会等待 FFG 目标和 O6 实际状态，但不会因为没有触觉而阻止运动。启动阶段应依次看到：
 
 ```text
+[run_teleop] UR5 启动第一步：先移动到 --start-joints；此时尚未初始化相机、GELLO、FFG 或数据集。
+[run_teleop] UR5 moveJ 目标: [ 0.   -1.57  1.57 -1.57 -1.57  0.  ]
+[run_teleop] UR5 moveJ 中等速度: 0.500 rad/s，加速度: 1.000 rad/s²
+[run_teleop] ✅ UR5 已到初始位置 (... s，最大误差 ... rad)；继续初始化其余链路。
 [run_teleop] ROS 2 输入就绪。
 [run_teleop] 读取两路相机与 follower 初始观测 ...
 [run_teleop] 初始观测就绪，校验 12 维控制链路 ...
-[run_teleop] 机械臂移动到 GELLO 起始位姿 ...
+[run_teleop] 校验并微调 UR5 与 GELLO 起始目标 ...
 [run_teleop] UR 当前关节:    [...]
 [run_teleop] GELLO 目标关节: [...]
 [run_teleop] 安全控制已启用：
@@ -822,26 +852,37 @@ Start 🚀🚀🚀
   cd /home/xiaohei/gello_ffg_linkerhand/gello_linkerhand
 
   python experiments/run_teleop_linkerhand.py \
-    --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+    --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0 \
     --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
     --use-save-interface \
-    --touch-visualizer \
     --repo-id local/ur5_linkerhand_matrix_touch_dataset \
     --fps 30 \
+    --dashboard-fps 30 \
     --image-writer-threads 8 \
     --task-name "pick up the cube"
 ```
 
-采集命令中的 `--touch-visualizer` 会让主控自动 source 当前仓库同级的 `ros2_hand_ws/install/setup.bash`，并打开默认选中右手 topic 的 `pressure_diagram` 窗口；窗口左侧是五指压力波形，右侧是五指 O6 `10×4` 矩阵热力图。它运行在独立、较低调度优先级的 ROS 2 子进程中，Conda 主进程仍不导入 `rclpy`；退出采集时窗口会一并关闭。这里刻意不启动整个 `gui_control`，因为其控制面板会持续发布关节命令，不适合与 FFG 遥操控制源并行运行。
+上述命令无需增加参数：`--startup-arm-speed-rad-s 0.5` 和 `--startup-arm-acceleration-rad-s2 1.0` 已是默认值。修改代码后的第一次运行前，必须先停止并重新启动 Terminal 5 的 follower，否则旧进程没有 `move_arm_to_joint_state` RPC。若希望暂时禁用自动启动回位，只能省略 `--start-joints`；此时程序会明确打印跳过提示。
 
-现场启动命令统一显式写出 `--touch-visualizer`，不依赖布尔参数的默认值。成功启动时，Terminal 6 会出现：
+无需额外可视化参数。`KBReset` 创建的唯一 Pygame 窗口同时显示：顶部 Episode/录制/GELLO 状态；中部 `WRIST` 与 `BASE` 两路 RGB；下部五个 O6 `10×4` `TACTILE MATRIX`；底部快捷键。窗口直接使用控制循环已经取得的观测，不 source ROS 2、不启动 `pressure_diagram`，也不发布任何 UR5/O6 命令。
+
+成功启动时，Terminal 6 会出现：
 
 ```text
-[run_teleop] 启动右手矩阵触觉可视化 （只读 pressure_diagram）...
-[run_teleop] 触觉可视化已启动；该窗口不发布灵巧手控制命令。
+[run_teleop] 统一 Pygame 可视化已启动：wrist + base + Tactile matrix + Episode/录制/GELLO 状态；独立渲染进程 PID=<pid>，GUI 慢帧不会阻塞控制或 LeRobot 采样。
 ```
 
-无桌面会话、远程无 X/Wayland 转发或本次明确不需要窗口时，直接从采集命令中删除 `--touch-visualizer` 即可；可视化默认不会启动。
+`--dashboard-fps` 默认就是 `30`，同时限制主进程发布可视化快照和子进程重绘的频率，不改变 100 Hz 控制、30 fps 采集、相机抓帧或 LeRobot schema。默认可继续使用 `30`：缩放、热力图和 `display.flip()` 已全部移到 nice `+5` 的独立进程。若整机 CPU 已被其他任务打满，仍可临时降到 `15`，但它现在只牺牲 GUI 流畅度，不应再成为采样线程的同步阻塞。窗口默认 `1600×960` 且可缩放；仍需桌面会话或 X/Wayland 转发，因为同一窗口负责接收安全快捷键。
+
+正常退出时还会输出：
+
+```text
+[dashboard] 独立渲染进程已关闭；主循环最慢快照发布 <x.xxx> ms，丢弃可视化更新 <n> 次（不影响控制与 LeRobot 数据帧）。
+```
+
+这里的“丢弃可视化更新”表示非阻塞共享区恰好忙，仪表盘继续显示上一张最新快照；它不是 Episode 的“错过采样点”。现场仍以按 `Q` 后的 LeRobot 诊断判断数据质量。
+
+旧启动脚本即使仍传 `--touch-visualizer` 也不会报未知参数，但只会打印“已弃用、已合并到 Pygame 仪表盘”的提示；`--touch-visualizer-setup` 同理。新命令应移除二者，避免误以为还会创建第二个 Qt 窗口。
 
 `--image-writer-threads` 默认就是 `8`，现场命令显式写出是为了便于核对。它只改变两路临时 PNG 的写入调度，不改变数据 schema、图像内容、Episode 时间戳或最终视频，因此同一 `repo_id` 可以继续追加。`0` 表示退回同步写图，仅用于性能对照；两路 `640×480` 采集时不建议设置为 `0`。
 
@@ -854,7 +895,7 @@ Start 🚀🚀🚀
 
 相机后台仍会获取完整 RGB/depth frameset，以保持 RealSense 原有配置和旧诊断客户端兼容；正式采集客户端设置为 RGB-only，因此 depth 数组不会经过 ZMQ 序列化到主控，也不会进入 observation 或 LeRobot 数据集。缓存响应同时携带 color frame 的 `frame_number`、硬件时间戳和服务端序号，这些字段只用于运行时的新帧判断，不改变现有 LeRobot schema，所以可以继续使用原 `repo_id`。
 
-可视化启动失败不会绕过采集安全检查：程序仍必须收到 shape 为 `(5,10,4)` 的新鲜触觉才允许开始录制，失败原因会以 `[run_teleop] ⚠️ 触觉可视化启动失败` 打印。
+仪表盘是只读显示层，不参与触觉 readiness 判定。即使面板尚在显示 `NO SIGNAL`，程序也不会把零矩阵当作真实触觉：启用触觉采集时仍必须收到 shape 为 `(5,10,4)`、source 正确且新鲜的矩阵才允许开始录制；录制中触觉中断仍会丢弃当前未完成 Episode。
 
 启动检查会同时等待：FFG 命令、O6 实际状态、O6 `matrix_touch` 触觉。只有收到五个 `10×4`、数值合法且新鲜的矩阵后才会开始；录制中断则丢弃当前未完成 Episode。若本次任务明确不记录触觉，才按附录 B 同时给 Terminal 5/6 传 `--no-touch` 并使用独立数据集名。
 
@@ -900,15 +941,17 @@ Start 🚀🚀🚀
 
 若出现 `18.878 s / 368 帧 / 19.493 fps / 错过 196 点` 一类结果，含义不是诊断误报：这一段约有 `368 + 196 = 564` 个目标采样槽，主循环只来得及保存 368 帧。第一轮排查发现旧路径每个采样帧都在主线程同步压缩两张 PNG；本机用两张随机 `640×480` 图离线测得 `add_frame()` 平均约 `47.250 ms`，已经超过 `33.333 ms` 的整帧预算。改成 8 个后台写图线程并让两路相机请求并行后，实机已从约 19.5 fps 提升到 29.47～29.65 fps。
 
-随后带/不带 `--touch-visualizer` 的实测仍分别出现约 `1.154%` / `1.761%` 漏点，最大相邻间隔都约为 `66.9 ms`，证明剩余问题不是触觉窗口，而是请求驱动相机与录制同为 30 Hz、偶尔跨过一个相机周期。当前版本进一步改为相机后台持续采集、主控读取最新缓存、重复序号不重传图像、正式链路 RGB-only，并用双相机真实 `frame_number` 门控写入；终端计时也从每控制周期刷新降为 2 Hz。这些修改不会复制旧帧或虚报 30 fps。
+历史版本带/不带旧 `--touch-visualizer` 的实测仍分别出现约 `1.154%` / `1.761%` 漏点，最大相邻间隔都约为 `66.9 ms`，当时已证明剩余问题不是 Qt 触觉窗口，而是请求驱动相机与录制同为 30 Hz、偶尔跨过一个相机周期。当前版本进一步改为相机后台持续采集、主控读取最新缓存、重复序号不重传图像、正式链路 RGB-only，并用双相机真实 `frame_number` 门控写入；终端计时也从每控制周期刷新降为 2 Hz。这些修改不会复制旧帧或虚报 30 fps。2026-08-09 后正式主控已不再启动该 Qt 窗口。
 
-完整优化后已在相同两路相机和 30 fps 配置下实测三条 Episode：有效帧率稳定在 `29.752～29.795 fps`，单条漏点率 `0.549%～0.816%`，综合约 `0.64%`，最大相邻帧间隔 `42.417 ms`。这说明原来同步写图和请求驱动相机造成的严重漏帧已经消除。诊断仍以“错过采样点: 0”为理想状态，但现场不再把任意一个严格计数都等同于坏轨迹；漏点率 `<1%`、有效帧率 `≥29.5 fps` 且最大相邻间隔 `<50 ms` 时可正常保留。只有完整链路长期超过 `2%`、重新出现约 `66.7 ms` 间隔或持续达不到 29.5 fps，才继续排查负载或考虑降低 `--fps`；降低 fps 会改变数据集 schema，必须换新的 `repo_id`。
+2026-08-10 首版统一 Pygame 窗口曾把软件缩放、触觉绘制和 `display.flip()` 同步插在 `save_interface.update()` 与下一次 `env.step()` 之间。本机离线测得默认 `1600×960` 完整重绘平均约 `5.81 ms`；现场一条 `43.207 s / 1237 帧` Episode 只有 `28.613 fps`，错过 `59` 点（`4.552%`），最大相邻间隔 `45.707 ms`。这类“很多次小延迟”会不断越过 33.333 ms 时间栅格，必须按 `D` 丢弃可重录轨迹。该同步路径现已删除，改为独立进程与非阻塞共享快照。修复后两条实机 Episode 分别达到 `29.759/29.763 fps`、漏点 `0.767%/0.786%`，最大相邻间隔 `42.686/42.732 ms`；合计漏点约 `0.777%`，确认此次性能回退已闭环。
+
+在加入同步统一窗口之前，完整相机/写盘优化曾在相同两路相机和 30 fps 配置下实测三条 Episode：有效帧率稳定在 `29.752～29.795 fps`，单条漏点率 `0.549%～0.816%`，综合约 `0.64%`，最大相邻帧间隔 `42.417 ms`；新异步窗口的两条复测结果已经落在该现场基线范围内。诊断仍以“错过采样点: 0”为理想状态；漏点率 `<1%`、有效帧率 `≥29.5 fps` 且最大相邻间隔 `<50 ms` 时可正常保留。只有完整链路长期超过 `2%`、重新出现约 `66.7 ms` 间隔或持续达不到 29.5 fps，才继续排查负载或考虑降低 `--fps`；降低 fps 会改变数据集 schema，必须换新的 `repo_id`。
 
 `Q` 只管数据，不会自动暂停 UR5，等待 `K/D` 时遥操仍继续。若选择 `D` 可直接删除；若选择 `K`，建议先按一次 GELLO 夹爪并确认 UR5 已暂停，再按 `K` 编码保存，因为视频编码可能让主控制循环停顿数秒。保存完成后再调整桌面。恢复前建议先把 GELLO 主臂摆到安全姿态附近，再按第二次夹爪。软件暂停/回位不能替代 UR 示教器急停和现场安全边界。
 
-`S/Q/K/D/Esc/Space` 由 Pygame 控制窗口接收，使用前要确认该窗口具有键盘焦点；触觉可视化窗口只负责显示，点击它之后要重新点回 Pygame 窗口再按采集快捷键。GELLO 夹爪按钮不依赖窗口焦点。不能把 `Space` 当作硬件急停。
+`S/Q/K/D/Esc/Space` 全部由统一 Pygame 仪表盘接收，使用前只需确认这一个窗口具有键盘焦点，不再需要在触觉窗和键盘窗之间切换。顶部状态块会实时确认 Episode 与 GELLO/UR5 状态，底部会高亮当前有效操作；GELLO 夹爪按钮仍不依赖窗口焦点。不能把 `Space` 当作硬件急停。
 
-Pygame 2.6.1 导入时产生的 `pkg_resources is deprecated` 是第三方弃用提示，与 UR5/GELLO 通信无关；键盘模块已只针对这一条 warning 做局部屏蔽，不会隐藏实际控制异常。
+Pygame 2.6.1 导入时产生的 `pkg_resources is deprecated` 是第三方弃用提示，与 UR5/GELLO 通信无关；仪表盘模块已只针对这一条 warning 做局部屏蔽，不会隐藏实际控制异常。
 
 #### 中断后的同名数据集追加
 
@@ -932,6 +975,8 @@ Terminal 1 bridge
 ```
 
 bridge 先启动可保证 O6 状态和命令链路完整；O6 驱动创建 matrix publisher 时已经有 subscriber，会开始读取并发布完整矩阵。
+
+Terminal 5 必须使用本次更新后的代码重新启动。Terminal 6 一运行就会先移动 UR5；启动前确认关节空间路径安全并把手放在示教器急停附近。UR5 到位后，才会继续连接相机、GELLO、FFG 和数据集并检查 O6 状态。
 
 ### C.3 可选诊断终端
 
@@ -1087,7 +1132,7 @@ Terminal 6：
 
 ```bash
 python experiments/run_teleop_linkerhand.py \
-  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0 \
+  --gello-port /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0 \
   --start-joints 0 -1.57 1.57 -1.57 -1.57 0 \
   --use-save-interface \
   --no-touch \
@@ -1189,7 +1234,8 @@ python experiments/launch_camera_nodes.py
 这行只证明两项条件满足：bridge 已收到 FFG 命令、follower 已收到 O6 实际状态。它不代表相机、UR follower、GELLO 串口和起始对齐都已经通过。后续阶段为：
 
 ```text
-ROS 2 输入就绪
+UR5 moveJ 到 --start-joints
+  → ROS 2 输入就绪
   → 读取两路相机与 follower 初始观测
   → 校验 12 维 action/state
   → 打印 UR 当前关节和 GELLO 目标关节
@@ -1197,8 +1243,9 @@ ROS 2 输入就绪
   → Start
 ```
 
+- 停在“UR5 启动第一步”：检查 Terminal 5 是否已用新代码重启、UR 示教器是否处于可远程控制状态，以及是否发生 protective stop；程序不会继续初始化其他链路；
 - 停在“读取两路相机与 follower 初始观测”：检查 Terminal 4 的两个预热日志、5000/5001，以及 Terminal 5 是否存活；
-- 停在“机械臂移动到 GELLO 起始位姿”：观察打印的两组关节值；超过 `0.5 rad` 会安全拒绝，不能提高阈值硬闯；
+- 停在“校验并微调 UR5 与 GELLO 起始目标”：观察打印的两组关节值；超过 `0.5 rad` 会安全拒绝，不能提高阈值硬闯；
 - 已出现 `Start` 后才停止，并伴随 `-3001` 或 `SerialException`：检查 GELLO USB，而不是先重启 UR。
 
 ### GELLO 初始化报 `-3001`
@@ -1212,8 +1259,8 @@ ROS 2 输入就绪
 还应确认权限和占用：
 
 ```bash
-ls -l /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
-lsof /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+ls -l /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0
+lsof /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0
 groups xiaohei
 ```
 
@@ -1256,14 +1303,14 @@ USB disconnect
 FTDI USB Serial Device converter now attached ...
 ```
 
-同日内核日志还在 `17:32:17` 明确记录序列号 `FTBTJFYI` 的 FTDI 从 `ttyUSB1` 断开，重新寻址时出现 `device not accepting address ..., error -71`；`17:53:04～17:53:55` 又出现 CH341、PCAN、FTDI 和其他 USB 设备成批断开，随后 `/dev/serial/by-id/` 与 `/dev/ttyUSB*` 均消失。这不是单个 Python warning，而是 USB 链路或共享 Hub/供电层面的故障。`by-id` 路径重建后能指向新节点，但原串口文件描述符已经失效，运行中的进程不能安全续接，所以必须先稳定硬件，再重新启动遥操。
+同日内核日志还在 `17:32:17` 明确记录当时旧设备序列号 `FTBTJFYI` 的 FTDI 从 `ttyUSB1` 断开，重新寻址时出现 `device not accepting address ..., error -71`；`17:53:04～17:53:55` 又出现 CH341、PCAN、FTDI 和其他 USB 设备成批断开，随后 `/dev/serial/by-id/` 与 `/dev/ttyUSB*` 均消失。这不是单个 Python warning，而是 USB 链路或共享 Hub/供电层面的故障。`by-id` 路径重建后能指向新节点，但原串口文件描述符已经失效，运行中的进程不能安全续接，所以必须先稳定硬件，再重新启动遥操。
 
 复现时立即保留证据：
 
 ```bash
 journalctl -k --since '10 minutes ago' | grep -E 'FTDI|ttyUSB|disconnect|urb status|-71'
-readlink -f /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
-lsof /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBTJFYI-if00-port0
+readlink -f /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0
+lsof /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTAOEW7T-if00-port0
 ```
 
 本机 FTDI 位于 Bus 1 的 Genesys 480 Mbps Hub 后面，并与 FFG 的 CH340、PCAN 等设备共享 Hub；两台 RealSense 则在另一条 5 Gbps 总线上。现场 `power/control=on`，没有证据表明是 USB autosuspend；故障期间也没有第二个进程持有 FTDI。因此当前优先级应是：
@@ -1405,7 +1452,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q gello experiments ros2_bridge
 ```
 
-2026-08-05 当前结果：Conda 下 `unittest discover` 共 47 项，46 项通过、1 项因 Conda 无 `rclpy` 按设计跳过；`compileall` 通过。测试覆盖 GELLO 六轴位置专用读取与断链、协议 v3、五指矩阵、ZMQ Wrapper、相机后台持续采集、v2 帧元数据、RGB-only、重复轮询轻量响应、旧相机协议兼容与错目录诊断、双相机并行读取和新帧门控、2 Hz 终端刷新、LeRobot schema、8 线程异步图像写入与安全关闭、同批合并与原目录续采、K/D、真实墙钟漏点诊断、触觉可视化隔离，以及 UR5 安全状态机。
+2026-08-10 当前结果：Conda 下 `unittest discover` 共 51 项，50 项通过、1 项因 Conda 无 `rclpy` 按设计跳过；`compileall` 通过。测试覆盖 GELLO 六轴位置专用读取与断链、协议 v3、五指矩阵、ZMQ Wrapper、相机后台持续采集、v2 帧元数据、RGB-only、重复轮询轻量响应、旧相机协议兼容与错目录诊断、双相机并行读取和新帧门控、2 Hz 终端刷新、LeRobot schema、8 线程异步图像写入与安全关闭、同批合并与原目录续采、K/D、真实墙钟漏点诊断、UR5 安全状态机，以及 dummy SDL 下统一仪表盘的双相机/触觉/状态完整渲染、颜色映射、窗口缩放、独立渲染进程、共享快照、按键队列和非阻塞锁冲突行为。旧 `TouchVisualizerProcess` 兼容 helper 仍有隔离测试，但正式主控不再调用它。
 
 若只回归本轮新增功能：
 
@@ -1416,6 +1463,7 @@ python -m unittest discover -s tests -p 'test_lerobot_append.py' -v
 python -m unittest discover -s tests -p 'test_lerobot_recording_diagnostics.py' -v
 python -m unittest discover -s tests -p 'test_camera_background_protocol.py' -v
 python -m unittest discover -s tests -p 'test_robot_env_parallel_cameras.py' -v
+python -m unittest discover -s tests -p 'test_teleop_dashboard.py' -v
 python -m unittest discover -s tests -p 'test_touch_visualizer.py' -v
 ```
 
