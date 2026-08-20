@@ -422,12 +422,50 @@ class LeRobotSaveInterface:
         # unsaved episode. They are not referenced by metadata and must not be
         # mixed into the next attempt with the same episode index.
         self.dataset.episode_buffer = self.dataset.create_episode_buffer()
-        self.dataset.clear_episode_buffer(delete_images=True)
+        self._clear_current_episode_buffer()
         if self.image_writer_threads > 0:
             self.dataset.start_image_writer(
                 num_processes=0,
                 num_threads=self.image_writer_threads,
             )
+
+    def _clear_current_episode_buffer(self) -> None:
+        """Clear one unsaved episode, including temporary video-frame PNGs.
+
+        LeRobot 0.4.4 ``clear_episode_buffer(delete_images=True)`` only
+        removes directories for ``dtype=image`` features. Our cameras use
+        ``dtype=video``, so their PNG directories must be removed explicitly
+        after LeRobot has waited for the asynchronous image writer.
+        """
+
+        episode_buffer = getattr(self.dataset, "episode_buffer", None)
+        episode_index = (
+            episode_buffer.get("episode_index")
+            if isinstance(episode_buffer, dict)
+            else None
+        )
+        if isinstance(episode_index, np.ndarray):
+            episode_index = (
+                episode_index.item()
+                if episode_index.size == 1
+                else episode_index[0]
+            )
+
+        video_image_dirs = []
+        meta = getattr(self.dataset, "meta", None)
+        get_image_file_dir = getattr(self.dataset, "_get_image_file_dir", None)
+        if episode_index is not None and callable(get_image_file_dir):
+            for video_key in getattr(meta, "video_keys", ()):
+                video_image_dirs.append(
+                    get_image_file_dir(int(episode_index), video_key)
+                )
+
+        # This call waits for the asynchronous writer before resetting the
+        # buffer. Delete video PNG directories only after that wait completes.
+        self.dataset.clear_episode_buffer(delete_images=True)
+        for image_dir in video_image_dirs:
+            if image_dir.is_dir():
+                shutil.rmtree(image_dir)
 
     def _save_current_episode(self) -> int:
         """Save one episode into the currently open LeRobot v3 batch."""
@@ -924,7 +962,7 @@ class LeRobotSaveInterface:
 
         elif state == "delete_episode" and self._episode_pending_decision:
             pending_frames = int(self.dataset.episode_buffer.get("size", 0))
-            self.dataset.clear_episode_buffer(delete_images=True)
+            self._clear_current_episode_buffer()
             self._episode_pending_decision = False
             self._reset_recording_diagnostics()
             print(
@@ -991,7 +1029,7 @@ class LeRobotSaveInterface:
                     "[LeRobot] 中断发生在 Episode 录制中；"
                     f"丢弃 {pending_frames} 帧未完成数据，保留此前已完成轨迹。"
                 )
-                self.dataset.clear_episode_buffer(delete_images=True)
+                self._clear_current_episode_buffer()
                 if self.is_recording:
                     self._print_recording_diagnostics(
                         stopped_monotonic,

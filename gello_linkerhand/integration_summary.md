@@ -1,6 +1,6 @@
 # UR5-CB3 + Linker Hand O6 + FFG（ROS 2 双工作区）融合集成说明
 
-> 更新时间：2026-08-10
+> 更新时间：2026-08-19
 > 适用目录：`gello_linkerhand/`、`ros2_hand_ws/`、`ros2_ffg_ws/`  
 > 运行平台：Ubuntu + ROS 2 Jazzy + Conda `gello_ffg_linkerhand`
 
@@ -17,6 +17,8 @@
 > **2026-07-28 跟随与原目录恢复修复：** GELLO 1～6 号关节改为 30 Hz 位置专用读取，第 7 号夹爪改为 10 Hz 独立容错读取；夹爪首帧真实数据到达前不会产生按钮事件，避免恢复通信时误暂停 UR5。明确为 `0 Episode / 0 Frame` 的中断数据集会在同一目录原地恢复，不再生成 `.incomplete-*` 目录。软件限频不能修复 USB `error -71` 物理掉线，实机复测前仍必须稳定 FTDI 线缆、Hub 供电和接地。
 
 > **2026-08-03 LeRobot v3 Episode 确认与批次保存：** `Q` 只结束当前 Episode、输出该条轨迹的墙钟采集诊断，并把它留在尚未提交的 buffer；随后按 `K` 才保留、编码并加入当前批次，按 `D` 则只删除这条未提交轨迹，不影响历史 Episode。writer 在按 `K` 后仍保持打开，同一次程序运行内的后续 Episode 会按 v3 规则合并进当前 Parquet/MP4；`Esc` 或正常 `Ctrl+C` 才统一 `finalize()` 整批数据。以后用同一 `repo_id` 启动时，程序会在原数据集目录和下一个 Episode 序号上继续追加。
+
+> **2026-08-19 LeRobot 视频临时帧清理与历史数据修复：** LeRobot 0.4.4 的 `clear_episode_buffer(delete_images=True)` 只清理 `dtype=image`，不会清理本项目两路 `dtype=video` 相机的临时 PNG；删除较长尝试后重录较短 Episode 时，旧尾帧可能被带入 MP4。当前 wrapper 已在按 `D`、录制中断丢弃和续采启动清理三条路径中，等待异步 writer 后显式删除当前 Episode 的所有 `video_keys` 临时目录。已备份并无损重封装修复 `local/ur5_linkerhand_matrix_touch_dataset` 的 Episode 6/13：每路分别移除 `250 + 413` 个未引用尾帧，两路 MP4 总帧数均由 `58,275` 恢复为与 data 一致的 `57,612`，53 条 Episode、schema、动作、状态、触觉和有效画面保持不变；可继续使用同一 `repo_id`，下一条为 Episode 53，新进程按 LeRobot v3 规则写入后续物理分片。
 
 > **2026-08-09 统一遥操仪表盘：** 原来分离的 Pygame 键盘窗口与 ROS/Qt `pressure_diagram` 已在正式主控中收敛为一个可缩放 Pygame 大窗口。窗口直接显示同一份 `RobotEnv` 观测中的 wrist、base、五指 O6 `10×4` 触觉矩阵，并在顶部显示 Episode、录制/待确认状态、GELLO/UR5 跟随/暂停/回位状态、任务名和运行时间；底部按当前状态高亮 `S/Q/K/D/Space/Esc`。正式流程不再启动额外 Qt/ROS 可视化子进程；旧 `--touch-visualizer` 参数仅为命令兼容保留。
 
@@ -280,13 +282,13 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
 
 #### 10. `gello/utils/control_utils.py`、`gello/env.py`、`gello/utils/arm_safety.py`
 
-- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；修复中断后的同名 `repo_id` 追加；为每条 Episode 增加真实墙钟采集诊断；将两路 PNG 改为异步写盘，将相机改成后台持续采集并用真实帧号阻止重复画面入库；增加 UR5 暂停、回安全姿态和平滑恢复的状态机，并向统一仪表盘提供只读状态摘要。
+- **What**：将 schema 固定为 state 12、action 12、touch `(5,10,4)` 和两路视频；修复中断后的同名 `repo_id` 追加及未保存视频 PNG 的完整清理；为每条 Episode 增加真实墙钟采集诊断；将两路 PNG 改为异步写盘，将相机改成后台持续采集并用真实帧号阻止重复画面入库；增加 UR5 暂停、回安全姿态和平滑恢复的状态机，并向统一仪表盘提供只读状态摘要。
 - **Why**：旧夹爪/旧触觉 schema 不能混写；同时 LeRobot v3 的 writer 需要在整批采集结束时显式 `finalize()`，否则 Parquet 可能缺少 footer，但每条 Episode 都提前 `finalize()` 又会破坏批内文件合并。原实现还在采集主线程内同步压缩两张 PNG，并让 30 fps 录制逐次阻塞等待恰好 30 Hz 的两路相机，完全没有调度余量。机械臂暂停与恢复也不能直接在高频循环中瞬间切换目标。
 - **How**：
   - `TOUCH_NAMES=[finger,row,column]` 声明三个轴，五指语义顺序固定为拇、食、中、无名、小；
   - 每帧保持三维 shape，验证有限值和 O6/触觉的 0～255 范围；
   - 100 Hz 控制循环按理想时间栅格降采样为 30 fps；
-  - 新建和续采数据集默认都启用 8 个 LeRobot 图像写入线程（两路相机各按 4 个配置），主循环只入队；`K`、`D`、异常清理和退出时会先等待队列完成，保证不会在图片尚未写完时编码或删除；
+  - 新建和续采数据集默认都启用 8 个 LeRobot 图像写入线程（两路相机各按 4 个配置），主循环只入队；`K`、`D`、异常清理和退出时会先等待队列完成，保证不会在图片尚未写完时编码或删除；由于 LeRobot 0.4.4 自带清理只遍历 `image_keys`，wrapper 会额外删除当前 Episode 的全部 `video_keys` 临时 PNG 目录，避免删除后重录混入旧尾帧；
   - 两个相机服务各自在后台持续执行 `wait_for_frames()` 并只缓存最新帧；wrist/base 客户端分别使用固定的单工作线程并行轮询缓存，同时主线程读取 follower，保持 ZMQ socket 的线程亲和性；
   - 相机 v2 响应携带 RealSense color frame 的 `frame_number`、硬件时间戳和服务端序号；缓存未变化时只返回轻量标记，主控复用本地数组，不再次传输整张图；
   - 正式采集要求 wrist/base 两个 `frame_number` 都比上一条已保存帧前进才调用 `add_frame()`；相同帧只等待下一轮，绝不复制旧图补齐 30 fps，元数据缺失时拒绝开始，录制中帧号回退或丢失则丢弃当前 Episode；
@@ -294,11 +296,11 @@ bridge 为了用 JSON/ZMQ 传输，会按 finger-major、row-major、column-majo
   - 每次实际保存帧时只用 `time.monotonic()` 记录内存计数，按 `Q`/`Esc` 后输出墙钟时长、有效帧率、错过采样点、最大调度延迟和最大相邻帧间隔；这些诊断不写入数据集、不复制旧帧，也不改变 LeRobot 的名义时间戳；
   - 追加已有数据集前核对 fps、dtype、shape 和 names；
   - 同一 `repo_id` 使用进程级文件锁，第二个采集进程会明确拒绝启动，避免并发写坏数据；
-  - 按 `Q` 只停止采样、输出当前 Episode 诊断并进入非阻塞确认状态；按 `K` 才执行 `save_episode()`，按 `D` 则清空当前 buffer 和临时图片，历史数据不受影响；确认前禁止按 `S` 开始下一条；
+  - 按 `Q` 只停止采样、输出当前 Episode 诊断并进入非阻塞确认状态；按 `K` 才执行 `save_episode()`，按 `D` 则清空当前 buffer，并在异步写入结束后删除两路视频临时图片；已经 finalize 的历史 Parquet/MP4 不受影响，确认前禁止按 `S` 开始下一条；
   - `get_dashboard_status()` 只返回 recorder mode、当前/下一 Episode、已保留条数、帧数、目标 fps 和任务名，不把 dataset 或 buffer 暴露给 GUI；`K`/`Esc` 编码期间通过共享键盘接口显示阻塞操作遮罩；
   - 按 `K` 保存后保持当前 writer 打开，同一程序批次内的 Episode 按 LeRobot v3 容量阈值自动合并到当前 Parquet 和两路 MP4；
   - 按 `Esc` 或正常 `Ctrl+C` 时统一关闭 writer 并 `finalize()`；以后以同一 `repo_id` 重启时仍打开原数据集目录，从下一个 Episode 继续，新批次使用目录内的下一个物理文件而不覆盖旧批次；
-  - 若退出时 Episode 尚未完成，删除其临时图片并清空 buffer；如果上次只留下明确的 `total_episodes=0` 且 `total_frames=0` 半成品，则只清理该零帧目录并在相同路径原地恢复，不改名、不创建 `.incomplete-*`；
+  - 若退出时 Episode 尚未完成，删除其 buffer、普通图片和两路视频临时 PNG；续采启动也会先清理下一个 Episode 编号可能残留的视频目录。如果上次只留下明确的 `total_episodes=0` 且 `total_frames=0` 半成品，则只清理该零帧目录并在相同路径原地恢复，不改名、不创建 `.incomplete-*`；
   - `ArmSafetyController` 使用 `FOLLOWING / PAUSED / RESETTING / SYNCING` 状态；回位和恢复衔接阶段默认每周期每关节最多变化 `0.015 rad`，避免恢复跟随时从 home 瞬跳到 GELLO 当前姿态；
   - 录制保存的是安全状态机过滤后、实际发给 follower 的 action；启用触觉时，矩阵未就绪则拒绝开始，录制中断则清空当前 Episode buffer。
 
@@ -1438,6 +1440,7 @@ groups "$USER" | grep dialout
 
 - 终端提示 `0 Episode / 0 Frame`：新版会清理未完成缓存并在原目录、原 ID 原地恢复，不会再创建 `.incomplete-*`，不需要手工删除原目录；
 - 已有完整 Episode，且上批由新版通过 `Esc` 或正常 `Ctrl+C` 结束并打印“当前采集批次已 finalize”：应能直接在原目录追加；
+- 使用 2026-08-19 之前的版本按过 `D`，且出现 MP4 帧数大于 `meta/info.json.total_frames`：旧版可能残留 `dtype=video` 临时 PNG。先完整备份，再按每条 Episode 的 `length` 与视频时间区间定位多余尾帧；不要只按 MP4 文件编号判断损坏，也不要直接删除整条历史 Episode；
 - 旧版本留下的 Parquet footer 损坏，或在新版按 `K` 保存后、尚未结束批次时被断电/`kill -9`：不要直接删除原目录。先完整备份数据集，再单独检查 `meta/info.json`、`meta/episodes`、`data` Parquet 和两路 MP4 的一致性；这类已落盘损坏不能靠猜测自动修复。
 
 ### GELLO 自动选错串口
@@ -1457,7 +1460,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q gello experiments ros2_bridge
 ```
 
-2026-08-10 当前结果：Conda 下 `unittest discover` 共 51 项，50 项通过、1 项因 Conda 无 `rclpy` 按设计跳过；`compileall` 通过。测试覆盖 GELLO 六轴位置专用读取与断链、协议 v3、五指矩阵、ZMQ Wrapper、相机后台持续采集、v2 帧元数据、RGB-only、重复轮询轻量响应、旧相机协议兼容与错目录诊断、双相机并行读取和新帧门控、2 Hz 终端刷新、LeRobot schema、8 线程异步图像写入与安全关闭、同批合并与原目录续采、K/D、真实墙钟漏点诊断、UR5 安全状态机，以及 dummy SDL 下统一仪表盘的双相机/触觉/状态完整渲染、颜色映射、窗口缩放、独立渲染进程、共享快照、按键队列和非阻塞锁冲突行为。旧 `TouchVisualizerProcess` 兼容 helper 仍有隔离测试，但正式主控不再调用它。
+2026-08-19 当前结果：Conda 下 `unittest discover` 共 61 项，60 项通过、1 项因 Conda 无 `rclpy` 按设计跳过；`compileall` 通过。测试覆盖 GELLO 六轴位置专用读取与断链、协议 v3、五指矩阵、ZMQ Wrapper、相机后台持续采集、v2 帧元数据、RGB-only、重复轮询轻量响应、旧相机协议兼容与错目录诊断、双相机并行读取和新帧门控、2 Hz 终端刷新、LeRobot schema、8 线程异步图像写入与安全关闭、同批合并与原目录续采、K/D 及两路 `video_keys` 临时 PNG 删除、真实墙钟漏点诊断、UR5 安全状态机，以及 dummy SDL 下统一仪表盘的双相机/触觉/状态完整渲染、颜色映射、窗口缩放、独立渲染进程、共享快照、按键队列和非阻塞锁冲突行为。旧 `TouchVisualizerProcess` 兼容 helper 仍有隔离测试，但正式主控不再调用它。
 
 若只回归本轮新增功能：
 

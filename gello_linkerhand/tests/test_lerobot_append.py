@@ -284,6 +284,20 @@ class LeRobotAppendTest(unittest.TestCase):
                 )
                 self.assertTrue(interface._episode_pending_decision)
                 self.assertEqual(interface.dataset.episode_buffer["size"], 1)
+                interface.dataset._wait_image_writer()
+                pending_episode_index = interface.dataset.episode_buffer[
+                    "episode_index"
+                ]
+                video_image_dirs = [
+                    interface.dataset._get_image_file_dir(
+                        pending_episode_index,
+                        video_key,
+                    )
+                    for video_key in interface.dataset.meta.video_keys
+                ]
+                self.assertTrue(
+                    all(image_dir.is_dir() for image_dir in video_image_dirs)
+                )
 
                 interface.update(
                     self._observation(),
@@ -293,6 +307,9 @@ class LeRobotAppendTest(unittest.TestCase):
                 self.assertFalse(interface._episode_pending_decision)
                 self.assertEqual(interface.dataset.episode_buffer["size"], 0)
                 self.assertEqual(interface.dataset.num_episodes, 1)
+                self.assertTrue(
+                    all(not image_dir.exists() for image_dir in video_image_dirs)
+                )
             finally:
                 interface.close()
 
